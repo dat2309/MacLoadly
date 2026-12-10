@@ -1,8 +1,48 @@
-.build/
-.venv/
-.engine/
-.runtime/
-dist/
+# Build output and downloaded runtimes
+/.build/
+/.swiftpm/
+/.venv/
+/.engine/
+/.runtime/
+/dist/
+/build/
+/DerivedData/
+/.venv.packaging-check-held/
+/.engine.packaging-check-held/
+
+# Packaged apps and device binaries
+*.app/
+*.dmg
+*.ipa
+*.dSYM/
+*.xcarchive/
+*.xcresult/
+
+# Python caches and test output
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+!.env.template
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+
+# Local editor state, logs and macOS files
+xcuserdata/
+*.xcuserstate
+*.log
+*.pid
 .DS_Store
+._*
