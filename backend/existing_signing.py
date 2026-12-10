@@ -32,6 +32,7 @@ def check_embedded_profile(path, udid):
         raise SecurityError("[E_EMBEDDED_EXPIRED] Provisioning profile có sẵn đã hết hạn hoặc thiếu ngày hết hạn.")
     if device_key(udid) not in {device_key(value) for value in info.get("ProvisionedDevices", [])}:
         raise SecurityError("[E_EMBEDDED_DEVICE] Provisioning profile không liệt kê iPhone đã chọn.")
+    return expiry.replace(tzinfo=timezone.utc)
 
 
 def import_identity(path, password):

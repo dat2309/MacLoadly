@@ -3,6 +3,7 @@
 No Xcode binaries or account credentials are bundled/copied. Missing Xcode is
 normal: the standalone USB/Bonjour transports continue to work.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,7 @@ from keychain_store import SecurityError
 from scheduler import device_key
 
 INSTALL_FEATURE = "com.apple.coredevice.feature.installapp"
+CONNECT_FEATURE = "com.apple.coredevice.feature.connectdevice"
 
 
 def active_transport(connection):
@@ -104,11 +106,49 @@ class CoreDevices:
             except Exception:
                 raise SecurityError("[E_COREDEVICE] CoreDevice chưa hoàn tất yêu cầu. Kiểm tra kết nối iPhone, Developer Mode và Xcode hỗ trợ phiên bản iOS hiện tại.") from None
 
-    def scan(self):
+    def probe_candidate(self, listed):
+        expected = listed["hardwareProperties"]["udid"]
         try:
-            rows = parse_devices(self.command(["list", "devices"], timeout=5))
+            report = self.command(["device", "info", "details", "--device", listed["identifier"]], timeout=6)
+        except SecurityError:
+            return None
+        details = report.get("result", {})
+        rows = parse_devices({"result": {"devices": [details]}})
+        if not rows or not rows[0]["paired"] or device_key(rows[0]["serial"]) != device_key(expected):
+            return None
+        return rows[0]
+
+    def scan(self):
+        self.devices = {}
+        try:
+            report = self.command(["list", "devices"], timeout=5)
         except SecurityError:
             return []
+        rows = parse_devices(report)
+        known = {device_key(row["serial"]) for row in rows}
+        candidates = []
+        for device in report.get("result", {}).get("devices", []):
+            hardware = device.get("hardwareProperties", {})
+            connection = device.get("connectionProperties", {})
+            udid = hardware.get("udid")
+            identifier = device.get("identifier")
+            if (hardware.get("platform") != "iOS" or not isinstance(udid, str)
+                    or not re.fullmatch(r"[0-9A-Fa-f-]{16,40}", udid)
+                    or not isinstance(identifier, str) or not re.fullmatch(r"[0-9A-Fa-f-]{36}", identifier)
+                    or device_key(udid) in known
+                    or connection.get("pairingState") != "paired"
+                    or connection.get("transportType") not in {"localNetwork", "wired"}
+                    or CONNECT_FEATURE not in {item.get("featureIdentifier") for item in device.get("capabilities", [])}):
+                continue
+            candidates.append(device)
+        if candidates:
+            # A paired device may be reachable before CoreDevice opens a tunnel.
+            # Use bounded probes and only publish rows confirmed live by details.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for row in pool.map(self.probe_candidate, candidates[:4]):
+                    if row is not None and device_key(row["serial"]) not in known:
+                        rows.append(row)
+                        known.add(device_key(row["serial"]))
         self.devices = {device_key(row["serial"]): row["core"] for row in rows}
         return rows
 
@@ -133,6 +173,14 @@ class CoreDevices:
         return {"UniqueDeviceID": hardware["udid"], "DeviceName": properties.get("name"),
                 "DeviceClass": hardware.get("deviceType", "iPhone"), "ProductType": hardware.get("productType"),
                 "ProductVersion": properties.get("osVersionNumber")}
+
+    def installed_app(self, udid, bundle_id):
+        identifier = self.devices[device_key(udid)]["identifier"]
+        report = self.command(["device", "info", "apps", "--device", identifier,
+                               "--bundle-id", bundle_id, "--include-all-apps"], timeout=15)
+        return next(({"version": app.get("version"), "build": app.get("bundleVersion")}
+                     for app in report.get("result", {}).get("apps", [])
+                     if app.get("bundleIdentifier") == bundle_id), None)
 
     def install(self, ipa, udid, progress=None):
         self.prepare(udid)

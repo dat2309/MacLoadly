@@ -126,29 +126,12 @@ MacLoadly kiểm tra mỗi 5 phút và khi Mac thức dậy. Mac phải thức, 
 
 Luồng đăng nhập, cài và gia hạn trên iPhone thật chưa được kiểm chứng đầy đủ. Xem [ghi chú bảo mật](SECURITY.md) trước khi dùng tài khoản Apple chính.
 
-## Kiểm thử
+## Kiểm tra bản đóng gói
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -v
 codesign --verify --deep --strict dist/MacLoadly.app
 .venv/bin/python scripts/check_bundle.py dist/MacLoadly.app
 ```
-
-55 kiểm thử bao gồm lịch gia hạn, thất bại từng app, khóa trong pipe, ký IPA giả bằng zsign thật,
-lưu phiên/khóa qua engine thật không ghi file rõ, migration hai bước, phát hiện sửa engine, chặn URL/redirect/proxy/tắt TLS và lọc lỗi nhạy cảm.
-Kiểm thử Wi-Fi bao gồm gộp thiết bị, ưu tiên USB, dùng địa chỉ Bonjour native, giới hạn địa chỉ nội bộ, cache kết quả, từ chối sai UDID và không tự ghép đôi khi thiếu pair record.
-Kiểm thử CoreDevice bao gồm đọc JSON, lọc nền tảng/UDID, kiểm tra khả năng cài, thiếu Xcode, giải nén IPA giữ executable/symlink và từ chối đường dẫn thoát thư mục. Đã xác nhận bộ dò CoreDevice nhận iPhone thực tế và preflight kết nối/cài thành công; chưa cài một IPA thật trong kiểm tra này.
-Kiểm thử Keychain riêng sử dụng keychain tạm, không sử dụng keychain/tài khoản iCloud của bạn:
-
-```sh
-swiftc -module-cache-path .build/module-cache Sources/MacLoadly/CredentialVault.swift tools/main.swift -o .build/keychain-self-test
-.build/keychain-self-test "$PWD/.runtime/keychain-self-test.keychain-db"
-dist/MacLoadly.app/Contents/MacOS/MacLoadly --security-smoke-test
-```
-
-Smoke test dùng vault giả rỗng và không đọc/ghi Keychain đăng nhập. macOS có thể yêu cầu quyền dịch vụ hệ thống khi chạy trong sandbox.
-Diagnostics thực tế đã xác nhận Python/dependencies, dịch vụ usbmuxd và zsign 1.1.3 hoạt động.
-Tại thời điểm kiểm tra chưa có iPhone kết nối và chưa đăng nhập Apple; luồng Apple ID/2FA, ký/cài thật, Wi-Fi, gia hạn thực và Login Items sau khi khởi động lại cần xác minh trên thiết bị.
 
 ## Mã nguồn chính
 
@@ -187,7 +170,7 @@ Mã `E_ADD_READ_IPA` là bước đọc file; `E_ADD_CACHE_IPA` là sao chép th
 
 ## Dùng chữ ký có sẵn hoặc chứng chỉ Xcode
 
-- **Cài bằng chữ ký có sẵn** chuyển nguyên IPA đã ký sang iPhone. Profile trong IPA phải còn hạn và chứa đúng UDID. iOS kiểm tra chữ ký khi cài. Lượt cài này không tạo mục tự gia hạn.
+- **Cài bằng chữ ký có sẵn** chuyển nguyên IPA đã ký sang iPhone. Profile trong IPA phải còn hạn và chứa đúng UDID. iOS kiểm tra chữ ký khi cài. Sau khi cài thành công, app xuất hiện trong danh sách với trạng thái **Chỉ theo dõi**. Với app đã cài bằng bản cũ, chọn IPA và bấm **Theo dõi app đã cài** để kiểm tra Bundle ID trên iPhone và thêm vào danh sách.
 - Để MacLoadly ký và gia hạn, đăng nhập bằng tài khoản thuộc cùng team với chứng chỉ Xcode. Trong Xcode, mở **Settings → Accounts → Manage Certificates**, xuất danh tính ký kèm khóa riêng dưới dạng `.p12`, rồi chọn **Nhập chứng chỉ Xcode…** trong MacLoadly và nhập mật khẩu file. Bản hiện tại đối chiếu chứng chỉ với team được engine chọn. File chỉ có certificate công khai không đủ để ký.
 - Sau khi nhập, chọn IPA và dùng **Ký bằng chứng chỉ Xcode và cài**. MacLoadly giữ Bundle ID gốc và vẫn xin profile hợp lệ từ Apple. Nếu Apple không còn liệt kê chứng chỉ hoặc profile không chứa chứng chỉ đó, thao tác dừng. MacLoadly dùng lại danh tính đã nhập cho tài khoản này khi gia hạn.
 - Khoá riêng đã nhập được giữ trong Keychain của MacLoadly. File `.p12` bạn xuất là bản sao của khóa ký, nên giữ riêng và không đưa lên Git.

@@ -21,7 +21,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/MacLoadly "$APP/Contents/MacOS/MacLoadly"
 cp -R backend "$APP/Contents/Resources/"
 cp -R security "$APP/Contents/Resources/"
-cp README.md SECURITY.md "$APP/Contents/Resources/"
+cp README.md SECURITY.md assets/MacLoadly.icns "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/bin"
 ZSIGN="$ROOT/.runtime/Engine/EmLoad/bin/zsign"
 if [ ! -x "$ZSIGN" ]; then
@@ -37,9 +37,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MacLoadly</string>
 <key>CFBundleIdentifier</key><string>vn.ntd.NTDLoadly</string>
 <key>CFBundleName</key><string>MacLoadly</string>
+<key>CFBundleIconFile</key><string>MacLoadly.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>MacLoadly kết nối iPhone trên mạng nội bộ để cài và gia hạn app.</string>

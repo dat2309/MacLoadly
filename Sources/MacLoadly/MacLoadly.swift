@@ -17,6 +17,7 @@ struct ManagedApp: Decodable, Identifiable {
     var bundle_id: String
     var udid: String
     var enabled: Bool
+    var signed_only: Bool?
     var expires_at: String?
     var last_success: String?
     var last_error: String?
@@ -313,13 +314,21 @@ enum Backend {
         }
     }
 
+    func trackSelectedIPA() {
+        guard let url = selectedIPA, !selectedPhone.isEmpty else { return }
+        Task {
+            await perform("track_installed", fields: ["ipa": url.path, "udid": selectedPhone])
+            if error == nil { message = "Đã kiểm tra app trên iPhone và thêm vào danh sách." }
+        }
+    }
+
     func installSelectedIPA() { installSelectedIPA(useExistingSignature: false) }
 
     func installSelectedIPA(useExistingSignature: Bool) {
         guard let url = selectedIPA, ipaPreview?.canInstall == true, !selectedPhone.isEmpty else { return }
         Task {
             await perform(useExistingSignature ? "install_signed" : "install", fields: ["ipa": url.path, "udid": selectedPhone])
-            if error == nil { message = useExistingSignature ? "Đã cài bằng chữ ký có sẵn. Lượt cài này không tự gia hạn." : "Đã ký và cài IPA." }
+            if error == nil { message = useExistingSignature ? "Đã cài bằng chữ ký có sẵn và lưu vào danh sách." : "Đã ký và cài IPA." }
             if error == nil { selectedIPA = nil; ipaPreview = nil }
         }
     }
@@ -563,6 +572,8 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Spacer()
                     if preview.has_embedded_provision == true {
+                        Button("Theo dõi app đã cài", action: model.trackSelectedIPA)
+                            .disabled(!installReady || !preview.canInstall)
                         Button("Cài bằng chữ ký có sẵn") { model.installSelectedIPA(useExistingSignature: true) }
                             .disabled(!installReady || !preview.canInstall)
                     }
@@ -592,10 +603,10 @@ struct ContentView: View {
                 Label("App đã quản lý", systemImage: "square.stack").font(.headline)
                 Spacer()
                 Button("Gia hạn tất cả") { Task { await model.perform("refresh") } }
-                    .disabled(model.busy || model.library?.apps.isEmpty != false)
+                    .disabled(model.busy || model.library?.apps.contains(where: { $0.signed_only != true }) != true)
             }
             if model.library?.apps.isEmpty != false {
-                Text("App sẽ xuất hiện tại đây sau khi ký và cài bằng MacLoadly.")
+                Text("App đã cài qua MacLoadly sẽ xuất hiện tại đây.")
                     .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 12)
             }
             ForEach(model.library?.apps ?? []) { app in
@@ -603,16 +614,28 @@ struct ContentView: View {
                     HStack {
                         Text(app.name ?? app.bundle_id).font(.headline)
                         Spacer()
-                        Toggle("Tự gia hạn", isOn: Binding(get: { app.enabled }, set: { enabled in
-                            Task { await model.perform("toggle", fields: ["id": app.id, "enabled": enabled]) }
-                        })).toggleStyle(.checkbox)
-                        Button("Gia hạn") { Task { await model.perform("refresh", fields: ["id": app.id]) } }
+                        if app.signed_only == true {
+                            Text("Chỉ theo dõi").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Toggle("Tự gia hạn", isOn: Binding(get: { app.enabled }, set: { enabled in
+                                Task { await model.perform("toggle", fields: ["id": app.id, "enabled": enabled]) }
+                            })).toggleStyle(.checkbox)
+                            Button("Gia hạn") { Task { await model.perform("refresh", fields: ["id": app.id]) } }
+                        }
                         Button(role: .destructive) { removeTarget = app } label: { Image(systemName: "ellipsis.circle") }
                             .help("Ngừng quản lý app")
                             .accessibilityLabel("Ngừng quản lý app")
                     }
                     Text("\(app.bundle_id) · iPhone …\(app.udid.suffix(8))").font(.caption).foregroundStyle(.secondary)
-                    Text("Hết hạn \(readableDate(app.expires_at)) · Lần cuối \(readableDate(app.last_success))").font(.caption)
+                    if app.signed_only == true {
+                        if let expiry = app.expires_at {
+                            Text("Profile hết hạn \(readableDate(expiry))").font(.caption)
+                        } else {
+                            Text("Đã xác nhận app có trên iPhone").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Hết hạn \(readableDate(app.expires_at)) · Lần cuối \(readableDate(app.last_success))").font(.caption)
+                    }
                     if let error = app.last_error, !error.isEmpty {
                         Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                     }

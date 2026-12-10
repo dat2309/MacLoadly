@@ -103,6 +103,41 @@ def entry_id(result):
     return hashlib.sha256((result["udid"] + ":" + result["bundle_id"]).encode()).hexdigest()
 
 
+def record_signed_app(state, info, udid, expiry=None, *, adopted=False):
+    bundle = info.get("bundle_id")
+    if not isinstance(bundle, str) or not bundle:
+        raise SecurityError("[E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ.")
+    record = {"udid": udid, "bundle_id": bundle, "name": info.get("display_name"),
+              "enabled": False, "signed_only": True,
+              "expires_at": expiry.isoformat() if expiry else None,
+              "last_success": None if adopted else now().isoformat()}
+    record["id"] = entry_id(record)
+    current = next((entry for entry in state["apps"] if entry["id"] == record["id"]), None)
+    if adopted and current is not None:
+        return
+    state["apps"] = [entry for entry in state["apps"] if entry["id"] != record["id"]] + [record]
+    save_state(state)
+
+
+def track_installed(state, request):
+    from emload import apps, ipa
+    source = Path(request["ipa"]).resolve(strict=True)
+    info = ipa.inspect(str(source))
+    bundle = info.get("bundle_id")
+    if not isinstance(bundle, str) or not bundle:
+        raise SecurityError("[E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ.")
+    udid = request["udid"]
+    phone = DISCOVERY.prepare(udid) if DISCOVERY is not None else None
+    if phone and phone.get("source") == "CoreDevice":
+        installed = DISCOVERY.core.installed_app(udid, bundle)
+    else:
+        installed = apps.list_installed(udid).get(bundle)
+    if not installed:
+        raise SecurityError("[E_TRACK_NOT_INSTALLED] Không tìm thấy app có Bundle ID này trên iPhone đã chọn.")
+    record_signed_app(state, info, udid, adopted=True)
+    return snapshot(state)
+
+
 def install(state, request):
     from emload import ipa, sideload
     phase = "READ_IPA"
@@ -117,12 +152,16 @@ def install(state, request):
                 info = ipa.inspect(str(staged))
                 if info.get("encrypted"):
                     raise SecurityError("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay.")
-                check_embedded_profile(staged, request["udid"])
+                if not isinstance(info.get("bundle_id"), str) or not info["bundle_id"]:
+                    raise SecurityError("[E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ.")
+                expiry = check_embedded_profile(staged, request["udid"])
                 phase = "DEVICE"
                 if DISCOVERY is not None:
                     DISCOVERY.prepare(request["udid"])
                 phase = "INSTALL"
                 apps.install(str(staged), request["udid"])
+            phase = "SAVE_RECORD"
+            record_signed_app(state, info, request["udid"], expiry)
             return snapshot(state)
         phase = "CACHE_IPA"
         library = ROOT / "IPAs"
@@ -175,16 +214,17 @@ def install(state, request):
         labels = {"DEVICE": "kiểm tra kết nối iPhone", "READ_IPA": "đọc IPA",
                   "CACHE_IPA": "sao chép IPA vào thư viện", "PREPARE_SIGNING": "chuẩn bị ký",
                   "PROVISION": "xin chứng chỉ/profile từ Apple", "SIGN": "ký IPA",
-                  "INSTALL": "cài IPA lên iPhone", "SAVE_RECORD": "lưu thông tin gia hạn"}
+                  "INSTALL": "cài IPA lên iPhone", "SAVE_RECORD": "lưu thông tin app đã cài"}
         raise SecurityError(f"[E_ADD_{phase}] Lỗi khi {labels[phase]}. " + safe_error(exc)) from None
 
 
 def refresh(state, force=False, selected=None):
     from emload import sideload, registry
-    if not state["apps"] or (not force and not state["automatic"]):
+    renewable = [entry for entry in state["apps"] if not entry.get("signed_only")]
+    if not renewable or (not force and not state["automatic"]):
         return snapshot(state)
     connected = [row["udid"] for row in devices() if row.get("ready", True)]
-    for entry in state["apps"]:
+    for entry in renewable:
         if selected and entry["id"] != selected:
             continue
         if not eligible(entry, connected, now(), force):
@@ -276,6 +316,8 @@ def dispatch(request):
         from existing_signing import import_identity
         import_identity(request["p12"], request["password"])
         return snapshot(state)
+    if action == "track_installed":
+        return track_installed(state, request)
     if action in ("install", "install_signed"):
         return install(state, request)
     if action in ("tick", "refresh"):
@@ -284,7 +326,7 @@ def dispatch(request):
         state["automatic"] = bool(request["enabled"])
     elif action == "toggle":
         for entry in state["apps"]:
-            if entry["id"] == request["id"]:
+            if entry["id"] == request["id"] and not entry.get("signed_only"):
                 entry["enabled"] = bool(request["enabled"])
     elif action == "forget":
         # Stop managing, never uninstall from the phone.
