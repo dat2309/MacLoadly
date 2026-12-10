@@ -28,6 +28,19 @@ class WifiTests(unittest.TestCase):
         self.assertEqual(merge_rows([network, usb]), [usb])
         self.assertEqual(merge_rows([usb, network]), [usb])
 
+    def test_mux_network_entries_require_live_connection(self):
+        offline = types.SimpleNamespace(serial="offline", connection_type="Network", devid=1)
+        online = types.SimpleNamespace(serial="online", connection_type="Network", devid=2)
+        usb = types.SimpleNamespace(serial="wired", connection_type="USB", devid=3)
+        client = types.SimpleNamespace(udid="online", close=AsyncMock())
+        with patch("pymobiledevice3.usbmux.list_devices", new=AsyncMock(return_value=[offline, online, usb])), \
+             patch("pymobiledevice3.lockdown.create_using_usbmux",
+                   new=AsyncMock(side_effect=[ConnectionError(), client])) as probe:
+            rows = asyncio.run(self.discovery.mux_rows())
+        self.assertEqual([row["serial"] for row in rows], ["online", "wired"])
+        self.assertTrue(all(not call.kwargs["autopair"] for call in probe.call_args_list))
+        client.close.assert_awaited_once()
+
     def test_native_bonjour_hints_do_not_need_python_browse(self):
         self.discovery.configure([{"port": 62078, "addresses": ["192.168.1.20", "8.8.8.8", "192.168.1.20"]},
                                   {"port": 80, "addresses": ["192.168.1.30"]}])

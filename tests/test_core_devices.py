@@ -19,7 +19,7 @@ def device():
     return {"identifier": "00000000-0000-0000-0000-000000000001",
             "hardwareProperties": {"udid": UDID, "platform": "iOS", "deviceType": "iPhone", "productType": "iPhone16,2"},
             "deviceProperties": {"name": "Synthetic Phone", "osVersionNumber": "27.0"},
-            "connectionProperties": {"pairingState": "paired", "transportType": "localNetwork"},
+            "connectionProperties": {"pairingState": "paired", "transportType": "localNetwork", "tunnelState": "connected"},
             "capabilities": [{"featureIdentifier": INSTALL_FEATURE}]}
 
 
@@ -31,6 +31,11 @@ class CoreDeviceTests(unittest.TestCase):
         self.assertEqual(rows[0]["connection_type"], "Network")
         self.assertEqual(rows[0]["serial"], UDID)
         self.assertTrue(rows[0]["paired"])
+
+    def test_paired_device_with_disconnected_tunnel_is_not_online(self):
+        offline = device()
+        offline["connectionProperties"]["tunnelState"] = "disconnected"
+        self.assertEqual(parse_devices({"result": {"devices": [offline]}}), [])
 
     def test_catalog_rejects_other_platform_or_malformed_udid(self):
         invalid = device()

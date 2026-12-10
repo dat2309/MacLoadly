@@ -67,8 +67,26 @@ class Discovery:
         except Exception:
             self.warning = "Dịch vụ USB chưa phản hồi; vẫn đang dò iPhone qua Wi-Fi."
             return []
+        async def reachable(row):
+            if row.connection_type == "USB":
+                return True
+            if row.connection_type != "Network":
+                return False
+            from pymobiledevice3.lockdown import create_using_usbmux
+            try:
+                client = await asyncio.wait_for(
+                    create_using_usbmux(serial=row.serial, connection_type="Network", autopair=False), 4)
+                try:
+                    return bool(client.udid and device_key(client.udid) == device_key(row.serial))
+                finally:
+                    await client.close()
+            except Exception:
+                return False
+
+        available = await asyncio.gather(*(reachable(row) for row in devices))
         return [{"serial": row.serial, "connection_type": row.connection_type,
-                 "device_id": row.devid, "name": "iPhone / iPad", "paired": True} for row in devices]
+                 "device_id": row.devid, "name": "iPhone / iPad", "paired": True}
+                for row, connected in zip(devices, available) if connected]
 
     async def bonjour_addresses(self):
         candidates = [address for hint in self.hints if isinstance(hint, dict) and hint.get("port") == 62078
@@ -124,8 +142,12 @@ class Discovery:
             return self.rows
         async def core_rows():
             return await asyncio.to_thread(self.core.scan) if self.core is not None else []
-        mux, addresses, core = await asyncio.gather(self.mux_rows(), self.bonjour_addresses(), core_rows())
-        probes = await asyncio.gather(*(asyncio.wait_for(self.probe(address), 14) for address in addresses), return_exceptions=True)
+        async def bonjour_rows():
+            addresses = await self.bonjour_addresses()
+            return await asyncio.gather(*(asyncio.wait_for(self.probe(address), 14) for address in addresses),
+                                        return_exceptions=True)
+
+        mux, probes, core = await asyncio.gather(self.mux_rows(), bonjour_rows(), core_rows())
         rows = merge_rows(mux + [row for row in probes if isinstance(row, dict)] + core)
         # Cache existing USB/Finder pairing in Keychain for Wi-Fi reconnects.
         await asyncio.gather(*(self.pair_record(row["serial"]) for row in rows if row.get("paired") and row.get("source") != "CoreDevice"), return_exceptions=True)
@@ -137,8 +159,12 @@ class Discovery:
 
     def prepare(self, serial):
         rows = self.list_devices()
-        if self.core is not None and any(device_key(row["serial"]) == device_key(serial) and row.get("source") == "CoreDevice" for row in rows):
+        selected = next((row for row in rows if device_key(row["serial"]) == device_key(serial)), None)
+        if selected is None:
+            raise SecurityError("[E_DEVICE_OFFLINE] iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại.")
+        if self.core is not None and selected.get("source") == "CoreDevice":
             self.core.prepare(serial)
+        return selected
 
     async def connect(self, serial=None, prefer_usb=True):
         from pymobiledevice3.lockdown import create_using_tcp

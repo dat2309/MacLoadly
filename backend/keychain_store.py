@@ -85,6 +85,6 @@ class SigningDirectory:
         self.directory, self.store, self.account = directory, store, account or "default"
 
     def __truediv__(self, name):
-        if name in ("certificate.json", "identity.p12"):
+        if name in ("certificate.json", "identity.p12", "xcode-certificate.json"):
             return self.store.path(f"signing/{self.account}/{name}")
         return self.directory / name

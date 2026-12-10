@@ -12,6 +12,9 @@ from keychain_store import SecurityError
 ANISETTE_HOST = "mac-ani.jkcoxson.com"
 APPLE_PATHS = {
     "gsa.apple.com": {
+        ("GET", "/auth"),
+        ("PUT", "/auth/verify/phone"),
+        ("POST", "/auth/verify/phone/securitycode"),
         ("POST", "/grandslam/GsService2"),
         ("GET", "/auth/verify/trusteddevice"),
         ("GET", "/grandslam/GsService2/validate"),

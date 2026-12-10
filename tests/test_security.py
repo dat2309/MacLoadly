@@ -74,6 +74,14 @@ class VaultTests(unittest.TestCase):
             self.assertNotIn(secret, value)
         self.assertIn("-20101", safe_error(RuntimeError("Apple error -20101: SYNTHETIC_TOKEN")))
 
+    def test_developer_rejection_exposes_only_numeric_code(self):
+        error_type = type("DeveloperServicesError", (Exception,), {"__module__": "emload.developer"})
+        message = safe_error(error_type("12345: private@example.test token=SECRET"))
+        self.assertIn("12345", message)
+        self.assertIn("E_DEVELOPER", message)
+        self.assertNotIn("private@example.test", message)
+        self.assertNotIn("SECRET", message)
+
     def test_key_pipe_is_anonymous_and_read_once(self):
         import stat
         fd = memory_key_pipe(b"synthetic-memory")

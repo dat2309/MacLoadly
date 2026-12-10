@@ -49,6 +49,16 @@ def safe_error(exc):
     if isinstance(exc, json.JSONDecodeError):
         return "[E_JSON] Dữ liệu cấu hình hoặc phản hồi dịch vụ không hợp lệ; không ghi đè dữ liệu hiện có."
     module = type(exc).__module__
+    if module == "emload.developer":
+        code = re.match(r"(-?\d{1,10}):", str(exc))
+        suffix = f" (mã {code.group(1)})" if code else ""
+        return "[E_DEVELOPER] Apple từ chối yêu cầu developer" + suffix + ". Kiểm tra quyền tài khoản, điều khoản Apple Developer và giới hạn thiết bị/App ID/chứng chỉ."
+    if module == "emload.ipa":
+        return "[E_IPA_INVALID] Không đọc được cấu trúc IPA. Kiểm tra ZIP, Payload/*.app và Info.plist; file có thể hỏng hoặc không phải IPA iOS."
+    if module == "emload.signing":
+        return "[E_SIGN] Không ký được IPA. Kiểm tra IPA chưa mã hóa, chứng chỉ và provisioning profile."
+    if module == "emload.sideload":
+        return "[E_SIDELOAD] Engine không hoàn tất sideload. Kiểm tra IPA đúng nền tảng iOS và trạng thái thiết bị."
     if module == "emload.gsa":
         text = str(exc)
         if "not signed in" in text or "sign in again" in text:
@@ -112,6 +122,9 @@ def secure_sign(signing, store, input_ipa, output_ipa, *, p12_path, p12_password
                 bundle_id=None, display_name=None, bundle_version=None, remove_extensions=True,
                 remove_watch=True, remove_uisd=True, enable_file_sharing=False, entitlements=None,
                 zip_level=6, temp_folder=None):
+    from install_performance import local_signed_archive
+    if local_signed_archive.get() and zip_level == 6:
+        zip_level = 1
     prefix = "ntd-keychain://"
     if not p12_path.startswith(prefix):
         raise SecurityError("Đã chặn ký bằng file khóa ngoài Keychain.")
@@ -203,6 +216,13 @@ def install(root, initial, manifest):
     signing.sign_ipa = lambda *args, **kwargs: secure_sign(signing, store, *args, **kwargs)
     from network_policy import install as install_network
     install_network(tls.ca_bundle(), root / "network-audit.jsonl")
+    from emload import gsa
+    from two_factor import install as install_two_factor
+    install_two_factor(gsa, anisette, tls)
+    from existing_signing import protect_signing
+    protect_signing()
+    from install_performance import reuse_team_list
+    reuse_team_list()
     return store
 
 

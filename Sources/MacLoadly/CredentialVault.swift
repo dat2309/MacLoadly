@@ -5,6 +5,21 @@ enum CredentialVault {
     private static let service = "vn.ntd.NTDLoadly.secrets.v1"
     private static let account = "engine-vault"
 
+    private static func failure(_ status: OSStatus, operation: String) -> NSError {
+        let message: String
+        switch status {
+        case errSecUserCanceled:
+            message = "[E_KEYCHAIN_CANCELLED] Yêu cầu truy cập Keychain đã bị hủy hoặc từ chối. Mở lại MacLoadly và chọn Allow trong hộp thoại macOS cho đúng ứng dụng. Nếu được hỏi, nhập mật khẩu keychain login (thường là mật khẩu đăng nhập Mac), không phải mật khẩu iCloud."
+        case errSecInteractionNotAllowed:
+            message = "[E_KEYCHAIN_INTERACTION] macOS chưa cho phép hiện hộp thoại Keychain. Mở khóa phiên Mac, mở cửa sổ MacLoadly và thử lại; kiểm tra keychain login đã được mở khóa."
+        case errSecAuthFailed:
+            message = "[E_KEYCHAIN_AUTH] Không xác thực được quyền Keychain. Kiểm tra mật khẩu keychain login và quyền của đúng bản MacLoadly đang mở. Đây không phải kết quả xác thực tài khoản iCloud."
+        default:
+            message = "Không \(operation) được Keychain (mã \(status)). Kiểm tra quyền cho MacLoadly; không lưu token ra file thay thế."
+        }
+        return NSError(domain: "MacLoadly", code: Int(status), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
     private static func query(_ keychain: SecKeychain? = nil) -> [String: Any] {
         var value: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                   kSecAttrService as String: service,
@@ -20,11 +35,12 @@ enum CredentialVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return ["version": 1, "items": [String: Any]()] }
-        guard status == errSecSuccess, let data = result as? Data,
+        guard status == errSecSuccess else { throw failure(status, operation: "đọc") }
+        guard let data = result as? Data,
               let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               value["version"] as? Int == 1, value["items"] is [String: Any] else {
-            throw NSError(domain: "MacLoadly", code: Int(status), userInfo: [NSLocalizedDescriptionKey:
-                "Không đọc được Keychain (mã \(status)). Mở khóa Keychain hoặc cấp quyền cho MacLoadly; không lưu token ra file thay thế."])
+            throw NSError(domain: "MacLoadly", code: -3, userInfo: [NSLocalizedDescriptionKey:
+                "[E_KEYCHAIN_FORMAT] Dữ liệu kho phiên không hợp lệ. Đã giữ nguyên dữ liệu, không tự xóa hoặc ghi đè Keychain."])
         }
         return value
     }
@@ -46,8 +62,7 @@ enum CredentialVault {
             status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else {
-            throw NSError(domain: "MacLoadly", code: Int(status), userInfo: [NSLocalizedDescriptionKey:
-                "Không lưu được Keychain (mã \(status)). Thao tác chưa được ghi nhận; không lưu token ra file thay thế."])
+            throw failure(status, operation: "lưu")
         }
         let checked = try JSONSerialization.data(withJSONObject: read(keychain), options: [.sortedKeys])
         guard checked == data else {

@@ -6,7 +6,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import time
@@ -15,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scheduler import eligible, parse_date
+from install_performance import reuse_ipa_inspection, signing_transport, stage_signed_ipa
 from hardening import safe_error, secret_file_candidates
 from keychain_store import SecurityError
 
@@ -74,8 +74,7 @@ def devices():
     return list(unique.values())
 
 
-def snapshot(state):
-    from emload import gsa
+def device_snapshot():
     try:
         connected = devices()
         device_error = ""
@@ -83,11 +82,19 @@ def snapshot(state):
             device_error = DISCOVERY.warning + " Kiểm tra quyền Local Network cho MacLoadly và mở khóa iPhone."
     except Exception as exc:
         connected, device_error = [], "Kết nối iPhone: " + safe_error(exc)
+    return {"devices": connected, "device_error": device_error}
+
+
+def snapshot(state):
+    from emload import gsa
+    connection = device_snapshot()
     try:
         account = public_account()
     except gsa.GsaError:
         account = {"signed_in": False, "email": ""}
-    return {**state, "devices": connected, "account": account, "device_error": device_error,
+    from existing_signing import has_imported_identity
+    account["xcode_identity"] = account["signed_in"] and has_imported_identity(account["email"])
+    return {**state, **connection, "account": account,
             "security": {"legacy_files": len(secret_file_candidates(ROOT)),
                          "anisette_provider": "mac-ani.jkcoxson.com"}}
 
@@ -98,36 +105,78 @@ def entry_id(result):
 
 def install(state, request):
     from emload import ipa, sideload
-    if DISCOVERY is not None:
-        DISCOVERY.prepare(request["udid"])
-    source = Path(request["ipa"]).resolve(strict=True)
-    info = ipa.inspect(str(source))
-    if info.get("encrypted"):
-        raise ValueError("IPA bị mã hóa FairPlay, không thể ký lại.")
-    library = ROOT / "IPAs"
-    library.mkdir(exist_ok=True)
-    digest = hashlib.sha256()
-    with source.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    cached = library / (digest.hexdigest() + ".ipa")
-    if not cached.exists():
-        temporary = cached.with_suffix(".partial")
-        try:
-            shutil.copyfile(source, temporary)
-            temporary.replace(cached)
-        finally:
-            temporary.unlink(missing_ok=True)
-    result = sideload.run_sideload(str(cached), request["udid"], remove_extensions=True)
-    # Preserve exact installed identity and options for future reinstalls.
-    from emload import registry
-    record = registry.get(result["bundle_id"])
-    if not record:
-        raise RuntimeError("Cài xong nhưng engine không trả về thông tin để gia hạn.")
-    record.update(id=entry_id(result), enabled=True, last_success=now().isoformat(), last_error="")
-    state["apps"] = [v for v in state["apps"] if v["id"] != record["id"]] + [record]
-    save_state(state)
-    return snapshot(state)
+    phase = "READ_IPA"
+    try:
+        source = Path(request["ipa"]).resolve(strict=True)
+        if request.get("action") == "install_signed":
+            from emload import apps
+            from existing_signing import check_embedded_profile
+            with tempfile.TemporaryDirectory(prefix="MacLoadly-signed-") as folder:
+                staged = Path(folder) / "signed.ipa"
+                stage_signed_ipa(source, staged)
+                info = ipa.inspect(str(staged))
+                if info.get("encrypted"):
+                    raise SecurityError("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay.")
+                check_embedded_profile(staged, request["udid"])
+                phase = "DEVICE"
+                if DISCOVERY is not None:
+                    DISCOVERY.prepare(request["udid"])
+                phase = "INSTALL"
+                apps.install(str(staged), request["udid"])
+            return snapshot(state)
+        phase = "CACHE_IPA"
+        library = ROOT / "IPAs"
+        library.mkdir(exist_ok=True)
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(dir=library, suffix=".partial", delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                with source.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        output.write(chunk)
+                        digest.update(chunk)
+                output.close()
+                cached = library / (digest.hexdigest() + ".ipa")
+                new_cache_entry = not cached.exists()
+                phase = "READ_IPA"
+                info = ipa.inspect(str(temporary if new_cache_entry else cached))
+                if info.get("encrypted"):
+                    raise SecurityError("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại. Dùng IPA do bạn tự build hoặc bản chưa mã hóa hợp lệ.")
+                if new_cache_entry:
+                    phase = "CACHE_IPA"
+                    temporary.replace(cached)
+            finally:
+                temporary.unlink(missing_ok=True)
+        phase = "DEVICE"
+        phone = DISCOVERY.prepare(request["udid"]) if DISCOVERY is not None else None
+        phase = "PREPARE_SIGNING"
+        def progress(step, *_):
+            nonlocal phase
+            # Never use free-form engine messages as diagnostics.
+            phase = {"provision": "PROVISION", "sign": "SIGN", "install": "INSTALL"}.get(step, phase)
+        from existing_signing import has_imported_identity
+        from emload import gsa
+        email = gsa.status().get("email")
+        options = {"bundle_id": info["bundle_id"]} if has_imported_identity(email) else {}
+        with reuse_ipa_inspection(ipa, cached, info), signing_transport(bool(phone and phone.get("source") == "CoreDevice")):
+            result = sideload.run_sideload(str(cached), request["udid"], remove_extensions=True,
+                                           on_progress=progress, **options)
+        phase = "SAVE_RECORD"
+        # Preserve exact installed identity and options for future reinstalls.
+        from emload import registry
+        record = registry.get(result["bundle_id"])
+        if not record:
+            raise RuntimeError("Cài xong nhưng engine không trả về thông tin để gia hạn.")
+        record.update(id=entry_id(result), enabled=True, last_success=now().isoformat(), last_error="")
+        state["apps"] = [v for v in state["apps"] if v["id"] != record["id"]] + [record]
+        save_state(state)
+        return snapshot(state)
+    except Exception as exc:
+        labels = {"DEVICE": "kiểm tra kết nối iPhone", "READ_IPA": "đọc IPA",
+                  "CACHE_IPA": "sao chép IPA vào thư viện", "PREPARE_SIGNING": "chuẩn bị ký",
+                  "PROVISION": "xin chứng chỉ/profile từ Apple", "SIGN": "ký IPA",
+                  "INSTALL": "cài IPA lên iPhone", "SAVE_RECORD": "lưu thông tin gia hạn"}
+        raise SecurityError(f"[E_ADD_{phase}] Lỗi khi {labels[phase]}. " + safe_error(exc)) from None
 
 
 def refresh(state, force=False, selected=None):
@@ -141,10 +190,10 @@ def refresh(state, force=False, selected=None):
         if not eligible(entry, connected, now(), force):
             continue
         try:
-            if DISCOVERY is not None:
-                DISCOVERY.prepare(entry["udid"])
+            phone = DISCOVERY.prepare(entry["udid"]) if DISCOVERY is not None else None
             old_expiry = parse_date(entry.get("expires_at"))
-            result = sideload.refresh_record(entry)
+            with signing_transport(bool(phone and phone.get("source") == "CoreDevice")):
+                result = sideload.refresh_record(entry)
             latest = registry.get(result["bundle_id"]) or {}
             entry.update({k: v for k, v in latest.items() if k not in ("id", "enabled")})
             expiry = parse_date(entry.get("expires_at"))
@@ -162,14 +211,29 @@ def refresh(state, force=False, selected=None):
     return snapshot(state)
 
 
+def inspect_ipa(request):
+    from emload import ipa
+    try:
+        source = Path(request["ipa"]).resolve(strict=True)
+        info = ipa.inspect(str(source))
+        return {key: info.get(key) for key in
+                ("display_name", "bundle_id", "version", "minimum_os", "platform", "encrypted", "icon", "has_embedded_provision")}
+    except Exception as exc:
+        raise SecurityError("[E_ADD_READ_IPA] Lỗi khi đọc IPA. " + safe_error(exc)) from None
+
+
 def dispatch(request):
-    state = read_state()
     action = request.get("action", "status")
+    if action == "inspect_ipa":
+        return inspect_ipa(request)
+    if action == "devices":
+        return device_snapshot()
+    state = read_state()
     legacy = secret_file_candidates(ROOT)
     if action == "tick" and legacy:
         # Startup must still load the library so the migration button is visible.
         return snapshot(state)
-    if action in ("login", "install", "refresh") and legacy:
+    if action in ("login", "request_sms", "install", "import_xcode_identity", "refresh", "list_certificates", "revoke_certificate") and legacy:
         raise SecurityError("Có dữ liệu đăng nhập cũ chưa được bảo vệ. Chọn “Bảo vệ dữ liệu cũ” trước khi tiếp tục.")
     if action in ("migrate", "finish-migration"):
         from hardening import migrate
@@ -177,6 +241,10 @@ def dispatch(request):
         return snapshot(state)
     if action == "status":
         return snapshot(state)
+    if action == "request_sms":
+        from emload import gsa
+        result = gsa.request_sms(request["email"].strip(), request["phone_id"])
+        return {"login_status": result["status"], "method": result["method"], "destination": result["destination"]}
     if action == "login":
         from emload import gsa
         email, password = request["email"].strip(), request["password"]
@@ -193,12 +261,22 @@ def dispatch(request):
                 raise SecurityError("Email không khớp với phiên xác thực đang chờ.")
         result = (gsa.complete_2fa(email, password, request["code"].strip())
                   if request.get("code") else gsa.begin_login(email, password))
-        return {"login_status": result["status"]}
+        if result["status"] == "2fa_required" and result.get("method") not in ("trusteddevice", "sms"):
+            gsa._clear_pending()
+            raise SecurityError("[E_2FA_UNSUPPORTED] Apple yêu cầu phương thức xác thực SMS hoặc loại khác mà engine hiện chưa hỗ trợ. MacLoadly chưa gửi mã và không tiếp tục hiện ô chờ mã cho nhánh này.")
+        return {"login_status": result["status"], **{key: result[key] for key in ("method", "phones", "destination") if key in result}}
     if action == "logout":
         from emload import gsa
         gsa.logout()
         return snapshot(state)
-    if action == "install":
+    if action in ("list_certificates", "revoke_certificate"):
+        from certificates import certificate_list, revoke_selected
+        return certificate_list() if action == "list_certificates" else revoke_selected(request)
+    if action == "import_xcode_identity":
+        from existing_signing import import_identity
+        import_identity(request["p12"], request["password"])
+        return snapshot(state)
+    if action in ("install", "install_signed"):
         return install(state, request)
     if action in ("tick", "refresh"):
         return refresh(state, force=action == "refresh", selected=request.get("id"))
@@ -227,6 +305,11 @@ def main():
         if not isinstance(message, dict) or "request" not in message or "vault" not in message:
             raise SecurityError("Mở MacLoadly để dùng kho đăng nhập được bảo vệ bằng Keychain.")
         request = message["request"]
+        if request.get("action") == "inspect_ipa":
+            from hardening import verify_engine
+            verify_engine(Path(__file__).resolve().parent.parent / "security/engine-manifest.json")
+            print(json.dumps({"ok": True, "data": inspect_ipa(request)}, ensure_ascii=False, default=str))
+            return 0
         with (ROOT / "operation.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

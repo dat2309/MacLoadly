@@ -69,7 +69,7 @@ Dữ liệu lúc sử dụng nằm trong `~/Library/Application Support/NTDLoadl
 Mật khẩu/mã xác thực đi từ giao diện sang tiến trình Python bằng stdin, không qua argv hay file cấu hình.
 Mật khẩu không được lưu. App macOS đọc/ghi Keychain, gửi snapshot cho tiến trình Python qua pipe, rồi lưu các thay đổi vào Keychain trước khi báo kết quả. Nếu Keychain thất bại thì dừng, không lưu file rõ thay thế. P12 được giải mã trong bộ nhớ, khóa PEM đi vào zsign qua anonymous pipe; không tạo file private key/P12 rõ trên ổ đĩa trong luồng mới.
 Không xuất token hoặc phản hồi đăng nhập thô ra giao diện/log.
-Luồng hiện tại dùng anisette từ `mac-ani.jkcoxson.com`, có thể gửi dữ liệu định danh máy/provisioning khi đăng nhập hoặc gia hạn. Không phải chỉ tải thư viện một lần. Email, mật khẩu/giá trị xác thực, mã 2FA và token đăng nhập chỉ được luồng đã rà soát gửi đến Apple. App hiển thị thông tin này trước khi đăng nhập. SMS 2FA chưa được engine hỗ trợ.
+Luồng hiện tại dùng anisette từ `mac-ani.jkcoxson.com`, có thể gửi dữ liệu định danh máy/provisioning khi đăng nhập hoặc gia hạn. Không phải chỉ tải thư viện một lần. Email, mật khẩu/giá trị xác thực, mã 2FA và token đăng nhập chỉ được luồng đã rà soát gửi đến Apple. App hiển thị thông tin này trước khi đăng nhập. Bản 0.5 bổ sung luồng SMS: lấy số tin cậy từ Apple, chọn số đã che bớt, chủ động yêu cầu gửi rồi nhập mã SMS. Luồng này mới được kiểm thử bằng mock, chưa xác minh gửi SMS/đăng nhập thành công với tài khoản thật.
 Nếu từng dùng bản cũ, bấm **Bảo vệ dữ liệu cũ** để chuyển file phiên/khóa sang Keychain. File cũ chỉ được gỡ sau một lần đọc lại Keychain và đối chiếu; không bảo đảm xóa dữ liệu khỏi backup/snapshot của hệ điều hành.
 Không gửi mật khẩu qua chat; nhập trực tiếp trong app.
 
@@ -118,7 +118,7 @@ Bạn có thể chép DMG sang Mac tương thích: **Apple Silicon, macOS 26.0+*
 4. Kết nối iPhone bằng cáp, mở khóa và chọn **Trust This Computer**.
 5. Bật **Developer Mode** trên iPhone nếu được yêu cầu.
 6. Trong **Finder → iPhone → General**, bật **Show this iPhone when on Wi-Fi**, bấm **Apply**.
-7. Trong MacLoadly, đọc thông tin kết nối trước khi đăng nhập Apple. Nhập mã xác thực từ thiết bị tin cậy khi được yêu cầu; engine hiện chưa hỗ trợ SMS 2FA.
+7. Trong MacLoadly, đọc thông tin kết nối trước khi đăng nhập Apple. Nếu Apple yêu cầu thiết bị tin cậy, nhập mã từ thiết bị đó. Nếu app hiện danh sách số tin cậy, chọn số → **Gửi mã SMS** → nhập mã trong tin nhắn → **Xác nhận**. Không dùng mã tạo thủ công trên Mac cho nhánh SMS.
 8. Chọn đúng iPhone → **Thêm IPA…** → chờ ký và cài hoàn tất.
 9. Bật **Tự gia hạn mỗi 24 giờ** và **Mở MacLoadly khi đăng nhập Mac**. Cho phép trong Login Items nếu macOS yêu cầu.
 
@@ -134,7 +134,7 @@ codesign --verify --deep --strict dist/MacLoadly.app
 .venv/bin/python scripts/check_bundle.py dist/MacLoadly.app
 ```
 
-41 kiểm thử bao gồm lịch gia hạn, thất bại từng app, khóa trong pipe, ký IPA giả bằng zsign thật,
+55 kiểm thử bao gồm lịch gia hạn, thất bại từng app, khóa trong pipe, ký IPA giả bằng zsign thật,
 lưu phiên/khóa qua engine thật không ghi file rõ, migration hai bước, phát hiện sửa engine, chặn URL/redirect/proxy/tắt TLS và lọc lỗi nhạy cảm.
 Kiểm thử Wi-Fi bao gồm gộp thiết bị, ưu tiên USB, dùng địa chỉ Bonjour native, giới hạn địa chỉ nội bộ, cache kết quả, từ chối sai UDID và không tự ghép đôi khi thiếu pair record.
 Kiểm thử CoreDevice bao gồm đọc JSON, lọc nền tảng/UDID, kiểm tra khả năng cài, thiếu Xcode, giải nén IPA giữ executable/symlink và từ chối đường dẫn thoát thư mục. Đã xác nhận bộ dò CoreDevice nhận iPhone thực tế và preflight kết nối/cài thành công; chưa cài một IPA thật trong kiểm tra này.
@@ -166,3 +166,28 @@ MacLoadly không phải sản phẩm của Sideloadly. Engine bên thứ ba đư
 không đưa mã nguồn engine vào source của MacLoadly. Nếu phân phối lại cần kiểm tra quyền sử dụng các thành phần upstream.
 
 Tên ứng dụng đã đổi từ NTDLoadly sang MacLoadly. Bundle ID, service Keychain và thư mục dữ liệu người dùng giữ định danh cũ để tiếp tục dùng dữ liệu hiện có; chúng không phụ thuộc vị trí app hoặc mã nguồn.
+
+## Xác thực SMS từ bản 0.5
+
+- Khi Apple trả nhánh `secondaryAuth`, app lấy danh sách số tin cậy bằng API Apple; không giả định ID số điện thoại là `1`.
+- Chỉ hiển thị hai số cuối; chỉ gửi SMS sau khi người dùng chọn số và bấm **Gửi mã SMS**.
+- Chỉ hiện ô nhập mã sau khi Apple trả HTTP thành công cho yêu cầu gửi. Điều này chưa chứng minh SMS đã đến điện thoại.
+- Gửi lại phải cách ít nhất 60 giây; không tự gửi lại, không tự thử lại mật khẩu. Phiên hết hạn sau 10 phút tính từ lúc tạo.
+- Nếu Apple từ chối, app hiển thị mã `E_2FA_HTTP_*` và không giả vờ đã gửi mã. Sau khi mã được chấp nhận, app thực hiện bước đăng nhập cuối để lấy token developer; vẫn có thể thất bại ở bước này.
+- Các endpoint mới chỉ nằm trên `gsa.apple.com`. Token chờ, ID số và thông tin phiên tiếp tục được bảo vệ trong Keychain.
+- Tham khảo giao thức: [SideStore apple-private-apis](https://github.com/SideStore/apple-private-apis/blob/master/icloud-auth/src/client.rs), [FindMy.py](https://github.com/malmeloo/FindMy.py/blob/main/findmy/reports/account.py). Không thay mã nguồn engine đã pin.
+- Chưa thử bằng tài khoản Apple thật; kiểm thử tự động xác nhận payload, che số, chọn ID, chặn gửi sai số, hạn phiên, cooldown và xác nhận mã bằng transport giả.
+
+
+## Thêm IPA từ bản 0.5.1
+
+Bấm **Chọn IPA…** để đọc tên, biểu tượng, Bundle ID và phiên bản. Bước này chưa ký/cài app. Chọn iPhone, đăng nhập rồi bấm **Ký và cài**. Khi lỗi, IPA vẫn được chọn để kiểm tra; không tự gửi lại thao tác thêm IPA.
+
+Mã `E_ADD_READ_IPA` là bước đọc file; `E_ADD_CACHE_IPA` là sao chép thư viện; `E_ADD_PREPARE_SIGNING` là chuẩn bị; `E_ADD_PROVISION` là xin chứng chỉ/profile Apple; `E_ADD_SIGN` là ký; `E_ADD_INSTALL` là cài lên iPhone; `E_ADD_SAVE_RECORD` là lưu dữ liệu quản lý sau cài. Mã này xác định bước thất bại, không tự chứng minh nguyên nhân. IPA mã hóa FairPlay bị chặn trước khi ký.
+
+## Dùng chữ ký có sẵn hoặc chứng chỉ Xcode
+
+- **Cài bằng chữ ký có sẵn** chuyển nguyên IPA đã ký sang iPhone. Profile trong IPA phải còn hạn và chứa đúng UDID. iOS kiểm tra chữ ký khi cài. Lượt cài này không tạo mục tự gia hạn.
+- Để MacLoadly ký và gia hạn, đăng nhập bằng tài khoản thuộc cùng team với chứng chỉ Xcode. Trong Xcode, mở **Settings → Accounts → Manage Certificates**, xuất danh tính ký kèm khóa riêng dưới dạng `.p12`, rồi chọn **Nhập chứng chỉ Xcode…** trong MacLoadly và nhập mật khẩu file. Bản hiện tại đối chiếu chứng chỉ với team được engine chọn. File chỉ có certificate công khai không đủ để ký.
+- Sau khi nhập, chọn IPA và dùng **Ký bằng chứng chỉ Xcode và cài**. MacLoadly giữ Bundle ID gốc và vẫn xin profile hợp lệ từ Apple. Nếu Apple không còn liệt kê chứng chỉ hoặc profile không chứa chứng chỉ đó, thao tác dừng. MacLoadly dùng lại danh tính đã nhập cho tài khoản này khi gia hạn.
+- Khoá riêng đã nhập được giữ trong Keychain của MacLoadly. File `.p12` bạn xuất là bản sao của khóa ký, nên giữ riêng và không đưa lên Git.

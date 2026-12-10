@@ -18,6 +18,12 @@ from scheduler import device_key
 INSTALL_FEATURE = "com.apple.coredevice.feature.installapp"
 
 
+def active_transport(connection):
+    if connection.get("tunnelState") != "connected":
+        return None
+    return {"localNetwork": "Network", "wired": "USB"}.get(connection.get("transportType"))
+
+
 def parse_devices(report):
     rows = []
     for device in report.get("result", {}).get("devices", []):
@@ -26,8 +32,11 @@ def parse_devices(report):
         udid = hardware.get("udid")
         if hardware.get("platform") != "iOS" or not isinstance(udid, str) or not re.fullmatch(r"[0-9A-Fa-f-]{16,40}", udid):
             continue
+        transport = active_transport(connection)
+        if transport is None:
+            continue
         rows.append({"serial": udid, "name": device.get("deviceProperties", {}).get("name") or "iPhone / iPad",
-                     "connection_type": "Network" if connection.get("transportType") == "localNetwork" else "USB",
+                     "connection_type": transport,
                      "paired": connection.get("pairingState") == "paired", "source": "CoreDevice",
                      "device_id": None, "core": device})
     return rows
@@ -112,6 +121,8 @@ class CoreDevices:
         actual = device.get("hardwareProperties", {}).get("udid", "")
         if device_key(actual) != device_key(udid) or device.get("connectionProperties", {}).get("pairingState") != "paired":
             raise SecurityError("CoreDevice không xác nhận đúng iPhone đã ghép đôi. Đã dừng trước khi ký app.")
+        if active_transport(device.get("connectionProperties", {})) is None:
+            raise SecurityError("[E_DEVICE_OFFLINE] iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại.")
         if INSTALL_FEATURE not in {feature.get("featureIdentifier") for feature in device.get("capabilities", [])}:
             raise SecurityError("Đã tìm thấy iPhone qua Xcode nhưng dịch vụ cài app chưa sẵn sàng. Kiểm tra Developer Mode và hỗ trợ iOS/DDI trong Xcode.")
         self.devices[device_key(udid)] = device
