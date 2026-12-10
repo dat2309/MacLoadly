@@ -4,6 +4,14 @@
 /build/
 /DerivedData/
 
+# Local runtime and build artifacts from older versions
+/.engine/
+/.runtime/
+/.venv/
+/dist/
+__pycache__/
+*.py[cod]
+
 # Packaged apps and device binaries
 *.app/
 *.dmg

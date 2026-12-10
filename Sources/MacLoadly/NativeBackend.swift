@@ -41,7 +41,8 @@ final class NativeBackend {
             return try await account.login(email: fields["email"] as? String ?? "",
                                            password: fields["password"] as? String ?? "", code: fields["code"] as? String)
         case "request_sms":
-            return try await account.sendSMS(email: fields["email"] as? String ?? "", phoneID: fields["phone_id"] as? UInt32)
+            let phoneID = (fields["phone_id"] as? Int).flatMap { UInt32(exactly: $0) }
+            return try await account.sendSMS(email: fields["email"] as? String ?? "", phoneID: phoneID)
         case "list_certificates", "revoke_certificate":
             let keys = ["email", "team", "serial", "fingerprint"]
             let selection = fields.filter { keys.contains($0.key) }.compactMapValues { $0 as? String }
@@ -157,12 +158,10 @@ final class NativeBackend {
             let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: JSONSerialization.data(withJSONObject: entry))
             guard try RenewalPolicy.isEligible(record, connected: connected, force: force) else { continue }
             do {
-                let oldExpiry = entry["expires_at"] as? String
                 let (source, udid) = try Self.selection(["ipa": entry["source_ipa"] as Any, "udid": entry["udid"] as Any])
                 let device = try await selectedDevice(udid)
                 let latest = try await provisionAndInstall(source, on: device, oldRecord: entry) { _ in }
                 entry.merge(latest.filter { $0.key != "id" && $0.key != "enabled" && $0.key != "last_success" }) { _, new in new }
-                try RenewalPolicy.checkExpiration(old: oldExpiry, new: entry["expires_at"] as? String)
                 entry["last_success"] = Self.timestamp()
                 entry["last_error"] = ""
                 entry["retry_after"] = NSNull()
@@ -208,6 +207,9 @@ final class NativeBackend {
         var assets = try await provisioning.prepare(bundleID: original, explicitBundleID: oldRecord?["bundle_id"] as? String,
                                                      expectedTeam: oldRecord?["team_id"] as? String, udid: device.udid,
                                                      deviceName: device.name, appName: name)
+        let expiryFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        let oldExpiry = oldRecord?["expires_at"] as? String
+        try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
         for attempt in 0...2 {
             phase("SIGN")
             try IPASigner.sign(source, to: output, assets: assets, intermediate: issuer,
@@ -223,7 +225,9 @@ final class NativeBackend {
                 let old = assets
                 phase("PROVISION")
                 assets = try await provisioning.refreshProfile(old, udid: device.udid)
-                if !old.importedIdentity, let profileID = old.profileID {
+                try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
+                if !old.importedIdentity, let profileID = old.profileID,
+                   profileID.caseInsensitiveCompare(assets.profileID ?? "") != .orderedSame {
                     transport.retireProfile(profileID, on: device)
                 }
             }
@@ -234,7 +238,7 @@ final class NativeBackend {
             "status": "installed", "name": name, "bundle_id": assets.bundleID, "udid": device.udid,
             "team_id": assets.team, "source_ipa": source.resolvingSymlinksInPath().path,
             "installed_at": installed, "last_success": installed, "last_error": "",
-            "expires_at": Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(assets.expires),
+            "expires_at": expiryFormat.format(assets.expires),
             "options": oldRecord?["options"] ?? [
                 "bundle_id": assets.importedIdentity ? original as Any : NSNull(),
                 "display_name": NSNull(), "bundle_version": NSNull(), "remove_extensions": removeExtensions,

@@ -57,8 +57,8 @@ public enum RenewalPolicy {
         var errorDescription: String? {
             switch self {
             case .invalidDate: return "Thời gian gia hạn lưu trong thư viện không hợp lệ."
-            case .expired: return "Cài lại xong nhưng provisioning profile không có thời hạn hợp lệ."
-            case .unchanged: return "Đã cài lại, nhưng Apple chưa cấp profile có thời hạn mới. Sẽ thử lại sau."
+            case .expired: return "Provisioning profile không có thời hạn hợp lệ."
+            case .unchanged: return "Apple chưa cấp profile có thời hạn muộn hơn. Sẽ thử lại sau."
             }
         }
     }
