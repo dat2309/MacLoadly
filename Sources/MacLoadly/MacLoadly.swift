@@ -3,6 +3,7 @@ import SwiftUI
 import ServiceManagement
 import UniformTypeIdentifiers
 import Security
+import MacLoadlyCore
 
 struct Phone: Decodable, Identifiable {
     var udid: String
@@ -11,32 +12,10 @@ struct Phone: Decodable, Identifiable {
     var ready: Bool?
     var id: String { udid }
 }
-struct ManagedApp: Decodable, Identifiable {
-    var id: String
-    var name: String?
-    var bundle_id: String
-    var udid: String
-    var enabled: Bool
-    var signed_only: Bool?
-    var expires_at: String?
-    var last_success: String?
-    var last_error: String?
-}
-struct IPAPreview: Decodable {
-    var display_name: String?
-    var bundle_id: String?
-    var version: String?
-    var minimum_os: String?
-    var platform: String?
-    var encrypted: Bool?
-    var icon: String?
-    var has_embedded_provision: Bool?
+extension IPAPreview {
     var image: NSImage? {
-        guard let icon, icon.hasPrefix("data:image/png;base64,"),
-              let data = Data(base64Encoded: String(icon.dropFirst("data:image/png;base64,".count))) else { return nil }
-        return NSImage(data: data)
+        icon.flatMap(NSImage.init(data:))
     }
-    var canInstall: Bool { encrypted != true && (platform == "ios" || platform == nil) && !(bundle_id ?? "").isEmpty }
 }
 struct Account: Decodable { var signed_in: Bool; var email: String; var xcode_identity: Bool? }
 struct TrustedPhone: Decodable, Identifiable { var id: Int; var label: String }
@@ -60,10 +39,6 @@ struct Library: Decodable {
     var device_error: String
     var security: SecurityStatus
 }
-struct Envelope: Decodable {
-    var ok: Bool
-    var error: String?
-}
 enum BackendError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case let .message(value) = self { return value }; return nil }
@@ -78,82 +53,38 @@ enum Backend {
         try? FileManager.default.removeItem(at: smokeDataRoot)
         exit(code)
     }
-    static func request(_ request: [String: Any]) async throws -> Data {
+    static func checkBundleSignature() throws {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
+              let code, SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures)), nil) == errSecSuccess else {
+            throw BackendError.message("Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi đọc Keychain.")
+        }
+    }
+
+    static func request(_ fields: [String: Any]) async throws -> Data {
         return try await Task.detached(priority: .utility) {
             // Validate bundled resources before loading credentials. Ad hoc signing
             // detects modification; it is not developer identity/notarization.
-            var code: SecStaticCode?
-            guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
-                  let code, SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures)), nil) == errSecSuccess else {
-                throw BackendError.message("Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi đọc Keychain.")
-            }
+            try checkBundleSignature()
             guard let resources = Bundle.main.resourceURL else {
                 throw BackendError.message("Không tìm thấy thư mục Resources.")
             }
-            let configURL = resources.appendingPathComponent("runtime.json")
-            guard let config = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: String],
-                  config["mode"] == "bundled", let python = config["python"] else {
-                throw BackendError.message("Thiếu runtime đóng gói trong app. Cài lại bản MacLoadly đầy đủ.")
+            let smoke = isSmokeTest
+            let root = smoke ? smokeDataRoot : OperationLock.dataRoot
+            return try await OperationLock.withAsyncLock(at: root) {
+                let vault = try EngineVault(smoke ? ["version": 1, "items": [String: Any]()] : CredentialVault.read())
+                let coordinator = NativeBackend(root: root, resources: resources, vault: vault,
+                                                bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
+                let result: Result<[String: Any], Error>
+                do { result = .success(try await coordinator.run(fields)) }
+                catch { result = .failure(error) }
+                if vault.changed && !smoke { try CredentialVault.write(vault.state) }
+                return try JSONSerialization.data(withJSONObject: result.get())
             }
-            let pythonURL = resources.appendingPathComponent(python).standardizedFileURL.resolvingSymlinksInPath()
-            guard pythonURL.path.hasPrefix(Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/") else {
-                throw BackendError.message("Đã chặn runtime nằm ngoài gói ứng dụng.")
-            }
-            guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
-                throw BackendError.message("[E_RUNTIME_MISSING] Thiếu worker trong bản app đang mở. Thoát MacLoadly rồi cài lại toàn bộ MacLoadly.app từ DMG mới.")
-            }
-            let process = Process()
-            process.executableURL = pythonURL
-            process.arguments = ["-I", "-B", resources.appendingPathComponent("backend/bridge.py").path]
-            var environment: [String: String] = ["HOME": NSHomeDirectory()]
-            environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-            environment["PYTHONUNBUFFERED"] = "1"
-            environment["EMLOAD_ZSIGN"] = resources.appendingPathComponent("bin/zsign").path
-            process.environment = environment
-            let smokeTest = isSmokeTest
-            if smokeTest {
-                try FileManager.default.createDirectory(at: smokeDataRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                environment["NTDLOADLY_DATA_DIR"] = smokeDataRoot.path
-                process.environment = environment
-            }
-            let usesKeychain = !smokeTest && (request["action"] as? String) != "inspect_ipa"
-            let vault: [String: Any] = !usesKeychain ? ["version": 1, "items": [String: Any]()] : try CredentialVault.read()
-            let input = try JSONSerialization.data(withJSONObject: ["request": request, "vault": vault])
-            let stdin = Pipe(), stdout = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            // Engine errors are returned as JSON. Never persist raw auth stderr.
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() }
-            catch {
-                let failure = error as NSError
-                throw BackendError.message("[E_RUNTIME_LAUNCH_\(failure.code)] Không khởi chạy được worker MacLoadlyEngine. Thoát app và mở lại bản đầy đủ từ Applications hoặc DMG mới.")
-            }
-            // A request can include Apple credentials; send via pipe, never argv.
-            try stdin.fileHandleForWriting.write(contentsOf: input)
-            try stdin.fileHandleForWriting.close()
-            let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1200, execute: deadline)
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            deadline.cancel()
-            guard !data.isEmpty else { throw BackendError.message("Engine không phản hồi hoặc đã hết thời gian chờ.") }
-            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw BackendError.message("Phản hồi engine không hợp lệ.")
-            }
-            // Never forward vault material to UI, diagnostics or error strings.
-            if let updatedVault = root["vault"] as? [String: Any], usesKeychain { try CredentialVault.write(updatedVault) }
-            let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-            guard envelope.ok else { throw BackendError.message(envelope.error ?? "Engine thất bại.") }
-            if request["action"] as? String == "migrate" {
-                return try await Backend.request(["action": "finish-migration"])
-            }
-            guard let value = root["data"] else {
-                throw BackendError.message("Phản hồi engine không hợp lệ.")
-            }
-            return try JSONSerialization.data(withJSONObject: value)
         }.value
     }
+
+
 }
 
 @MainActor final class Model: ObservableObject {
@@ -246,12 +177,38 @@ enum Backend {
             var request = fields
             request["action"] = action
             request["bonjour"] = wifi.endpoints
+            if action == "migrate" {
+                try await Task.detached(priority: .utility) {
+                    try Backend.checkBundleSignature()
+                    try LegacyCredentialMigration.migrate(read: { try CredentialVault.read() },
+                                                          write: { try CredentialVault.write($0) })
+                }.value
+                request["action"] = "status"
+            }
             let data = try await Backend.request(request)
             try apply(data)
             error = nil
         } catch {
             self.error = error.localizedDescription
             message = action == "install" ? "Thêm IPA chưa hoàn tất. Chưa xác nhận cài thành công; không tự thử lại thao tác thêm IPA." : "Chưa hoàn tất. Xem lỗi để xử lý trước khi thử lại."
+        }
+    }
+
+    func changeLibrary(_ change: LibraryStore.Change) async {
+        guard !busy, library != nil else { return }
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let contents = try await Task.detached(priority: .utility) {
+                try LibraryStore().apply(change)
+            }.value
+            library?.apps = contents.apps
+            library?.automatic = contents.automatic
+            message = "Đã lưu thay đổi trong thư viện."
+        } catch {
+            self.error = error.localizedDescription
+            message = "Chưa lưu được thay đổi trong thư viện."
         }
     }
 
@@ -303,8 +260,9 @@ enum Backend {
             message = "Đang đọc thông tin IPA…"
             defer { busy = false }
             do {
-                let data = try await Backend.request(["action": "inspect_ipa", "ipa": url.path])
-                ipaPreview = try JSONDecoder().decode(IPAPreview.self, from: data)
+                ipaPreview = try await Task.detached(priority: .utility) {
+                    try IPAInspection.preview(url)
+                }.value
                 selectedIPA = url
                 message = "Đã đọc IPA. Kiểm tra thông tin rồi bấm Ký và cài."
             } catch {
@@ -453,7 +411,7 @@ struct ContentView: View {
         }
         .confirmationDialog("Ngừng quản lý \(removeTarget?.name ?? "app")?", isPresented: Binding(get: { removeTarget != nil }, set: { if !$0 { removeTarget = nil } })) {
             Button("Ngừng quản lý", role: .destructive) {
-                if let app = removeTarget { Task { await model.perform("forget", fields: ["id": app.id]) } }
+                if let app = removeTarget { Task { await model.changeLibrary(.forget(id: app.id)) } }
                 removeTarget = nil
             }
         } message: { Text("App và dữ liệu trên iPhone vẫn được giữ lại.") }
@@ -498,7 +456,7 @@ struct ContentView: View {
             Text("Cài đặt").font(.headline)
             Toggle("Tự gia hạn khi iPhone kết nối", isOn: Binding(
                 get: { model.library?.automatic ?? true },
-                set: { enabled in Task { await model.perform("automatic", fields: ["enabled": enabled]) } }
+                set: { enabled in Task { await model.changeLibrary(.setAutomatic(enabled)) } }
             )).disabled(model.busy || model.library == nil)
             Toggle("Mở MacLoadly khi đăng nhập Mac", isOn: Binding(get: { model.loginEnabled }, set: model.setLogin))
             Text("MacLoadly kiểm tra app đến hạn mỗi 5 phút và khi Mac thức dậy.")
@@ -618,7 +576,7 @@ struct ContentView: View {
                             Text("Chỉ theo dõi").font(.caption).foregroundStyle(.secondary)
                         } else {
                             Toggle("Tự gia hạn", isOn: Binding(get: { app.enabled }, set: { enabled in
-                                Task { await model.perform("toggle", fields: ["id": app.id, "enabled": enabled]) }
+                                Task { await model.changeLibrary(.setEnabled(id: app.id, enabled: enabled)) }
                             })).toggleStyle(.checkbox)
                             Button("Gia hạn") { Task { await model.perform("refresh", fields: ["id": app.id]) } }
                         }
@@ -853,10 +811,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await testModel.perform("status")
                     if let error = testModel.error {
-                        print("Wi-Fi scan worker test failed: \(error)")
+                        print("Wi-Fi scan test failed: \(error)")
                         Backend.finishSmokeTest(1)
                     }
-                    print("GUI Wi-Fi scan \(attempt): worker request OK; empty synthetic vault only")
+                    print("GUI Wi-Fi scan \(attempt): Swift discovery OK with a synthetic vault")
                 }
                 Backend.finishSmokeTest(0)
             }
@@ -869,7 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard !status.account.signed_in, status.security.anisette_provider == "mac-ani.jkcoxson.com" else {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }
-                    print("Signed app → isolated Python → hardened engine round-trip OK; synthetic empty vault only")
+                    print("Signed app, Swift backend and synthetic Keychain smoke test passed")
                     Backend.finishSmokeTest(0)
                 } catch {
                     print("Security smoke test failed: \(error.localizedDescription)")

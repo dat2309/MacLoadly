@@ -1,0 +1,251 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000001 /* MacLoadly.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* MacLoadly.swift */; };
+		A10000000000000000000002 /* CredentialVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* CredentialVault.swift */; };
+		A10000000000000000000003 /* LegacyCredentialMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* LegacyCredentialMigration.swift */; };
+		A10000000000000000000004 /* NativeBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* NativeBackend.swift */; };
+		A10000000000000000000005 /* WifiBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* WifiBrowser.swift */; };
+		A10000000000000000000006 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* LibraryStore.swift */; };
+		A10000000000000000000007 /* MacLoadly.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* MacLoadly.icns */; };
+		A10000000000000000000008 /* security in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008 /* security */; };
+		A10000000000000000000009 /* MacLoadlyCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000000000000000000002 /* MacLoadlyCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000000000000000000001 /* MacLoadly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLoadly.swift; sourceTree = "<group>"; };
+		A20000000000000000000002 /* CredentialVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialVault.swift; sourceTree = "<group>"; };
+		A20000000000000000000003 /* LegacyCredentialMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyCredentialMigration.swift; sourceTree = "<group>"; };
+		A20000000000000000000004 /* NativeBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBackend.swift; sourceTree = "<group>"; };
+		A20000000000000000000005 /* WifiBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WifiBrowser.swift; sourceTree = "<group>"; };
+		A20000000000000000000006 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
+		A20000000000000000000007 /* MacLoadly.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; name = MacLoadly.icns; path = assets/MacLoadly.icns; sourceTree = "<group>"; };
+		A20000000000000000000008 /* security */ = {isa = PBXFileReference; lastKnownFileType = folder; path = security; sourceTree = "<group>"; };
+		A20000000000000000000009 /* MacLoadly-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "MacLoadly-Info.plist"; path = "Config/MacLoadly-Info.plist"; sourceTree = "<group>"; };
+		A2000000000000000000000A /* MacLoadly.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacLoadly.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A30000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000009 /* MacLoadlyCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000000000000000000002 /* MacLoadly */,
+				A20000000000000000000009 /* MacLoadly-Info.plist */,
+				A20000000000000000000007 /* MacLoadly.icns */,
+				A20000000000000000000008 /* security */,
+				A40000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000000000000000000002 /* MacLoadly */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000001 /* MacLoadly.swift */,
+				A20000000000000000000002 /* CredentialVault.swift */,
+				A20000000000000000000003 /* LegacyCredentialMigration.swift */,
+				A20000000000000000000004 /* NativeBackend.swift */,
+				A20000000000000000000005 /* WifiBrowser.swift */,
+				A20000000000000000000006 /* LibraryStore.swift */,
+			);
+			name = MacLoadly;
+			path = Sources/MacLoadly;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A2000000000000000000000A /* MacLoadly.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000000000000000000001 /* MacLoadly */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000000000000000000002 /* Build configuration list for PBXNativeTarget "MacLoadly" */;
+			buildPhases = (
+				A30000000000000000000002 /* Sources */,
+				A30000000000000000000001 /* Frameworks */,
+				A30000000000000000000003 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = MacLoadly;
+			packageProductDependencies = (
+				A90000000000000000000002 /* MacLoadlyCore */,
+			);
+			productName = MacLoadly;
+			productReference = A2000000000000000000000A /* MacLoadly.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A60000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1500;
+			};
+			buildConfigurationList = A80000000000000000000001 /* Build configuration list for PBXProject "MacLoadly" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A40000000000000000000001;
+			packageReferences = (
+				A90000000000000000000001 /* XCLocalSwiftPackageReference "." */,
+			);
+			productRefGroup = A40000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000000000000000000001 /* MacLoadly */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A30000000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000007 /* MacLoadly.icns in Resources */,
+				A10000000000000000000008 /* security in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A30000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* MacLoadly.swift in Sources */,
+				A10000000000000000000002 /* CredentialVault.swift in Sources */,
+				A10000000000000000000003 /* LegacyCredentialMigration.swift in Sources */,
+				A10000000000000000000004 /* NativeBackend.swift in Sources */,
+				A10000000000000000000005 /* WifiBrowser.swift in Sources */,
+				A10000000000000000000006 /* LibraryStore.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A70000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A70000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A70000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Config/MacLoadly-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = vn.ntd.NTDLoadly;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A70000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Config/MacLoadly-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = vn.ntd.NTDLoadly;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A80000000000000000000001 /* Build configuration list for PBXProject "MacLoadly" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A70000000000000000000001 /* Debug */,
+				A70000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A80000000000000000000002 /* Build configuration list for PBXNativeTarget "MacLoadly" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A70000000000000000000003 /* Debug */,
+				A70000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A90000000000000000000001 /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ".";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A90000000000000000000002 /* MacLoadlyCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A90000000000000000000001 /* XCLocalSwiftPackageReference "." */;
+			productName = MacLoadlyCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A60000000000000000000001 /* Project object */;
+}

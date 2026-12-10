@@ -1,176 +1,51 @@
 # MacLoadly
 
-Ứng dụng macOS cá nhân để cài IPA và tự ký lại app iPhone/iPad qua USB hoặc Wi-Fi.
-Giao diện, thư viện IPA và bộ lập lịch được viết riêng bằng SwiftUI/Python.
-Phần Apple ID, provisioning, ký và cài đặt sử dụng engine [EmLoad](https://github.com/EmCommunity/EmLoad)
-ở commit `5c30bc5132d8c4ffc91b903a6faa763d15a9a3df`, cùng [zsign](https://github.com/zhlynn/zsign).
-Phiên bản 0.3 đóng gói đầy đủ Python, engine, dependencies và zsign, đồng thời giữ bảo vệ Keychain và chính sách mạng; chưa xác minh cài/gia hạn trên thiết bị thực với tài khoản Apple. Xem [kết quả rà soát bảo mật](SECURITY.md) trước khi đăng nhập.
+MacLoadly là ứng dụng macOS dùng để ký, cài và gia hạn IPA trên iPhone hoặc iPad qua USB hoặc Wi-Fi. Giao diện SwiftUI, đăng nhập Apple, provisioning, ký IPA, giao tiếp thiết bị và thư viện đều chạy bằng Swift. App dùng các framework và công cụ có sẵn của macOS.
 
-## Mở bản đã build trên Mac này
+## Build và chạy trong Xcode
 
-```sh
-open dist/MacLoadly.app
-```
+Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme **MacLoadly** và đích **My Mac**, rồi nhấn **⌘B** để build hoặc **⌘R** để chạy. Xcode đóng gói tài nguyên và ký ad hoc. App hỗ trợ macOS 14.0 trở lên.
 
-1. Kết nối iPhone bằng cáp, mở khóa và chọn **Trust This Computer**.
-2. Bật **Developer Mode** trên iPhone nếu iOS yêu cầu.
-3. Trong Finder → iPhone → General, bật **Show this iPhone when on Wi-Fi** và Apply.
-4. Trong MacLoadly, đăng nhập Apple và nhập mã xác thực khi được yêu cầu.
-5. Chọn đúng thiết bị, bấm **Thêm IPA…**, chờ ký/cài hoàn tất.
-6. Bật **Mở MacLoadly khi đăng nhập Mac**. Cho phép trong Login Items nếu macOS yêu cầu.
-7. Giữ **Tự gia hạn mỗi 24 giờ** bật. Đóng cửa sổ vẫn chạy ở menu bar; **Thoát MacLoadly** sẽ dừng việc kiểm tra cho đến khi mở lại.
+Để tìm bản build, nhấp chuột phải vào **MacLoadly.app** trong nhóm **Products** của Xcode rồi chọn **Show in Finder**.
 
-App Mac được ký ad hoc trên chính máy này, không sử dụng provisioning profile iOS 7 ngày.
-Không cần app đồng hành trên iPhone. Bản 0.3 chứa Python 3.12, engine, các Python packages, zsign và thư viện native ngay trong `.app`. Máy sử dụng không cần Python, Homebrew, `.venv`, `.engine` hoặc thư mục mã nguồn.
-Bản build hiện tại dành cho **Apple Silicon (arm64), macOS 26.0 trở lên**; chưa phải universal binary cho Intel. App ký ad hoc, chưa được Apple notarize.
+## Sử dụng app
 
-## Cơ chế tự gia hạn
+1. Cắm iPhone, mở khóa và chọn **Trust This Computer** khi Finder hoặc iPhone hỏi.
+2. Bật **Developer Mode** nếu iOS yêu cầu.
+3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. Nhập mật khẩu và mã xác thực trực tiếp trong app.
+4. Chọn thiết bị, bấm **Thêm IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn.
+5. Bật **Tự gia hạn mỗi 24 giờ**. Có thể bật **Mở MacLoadly khi đăng nhập Mac** trong phần cài đặt.
 
-- Khi app Mac khởi động, khi Mac thức dậy và mỗi 5 phút, kiểm tra thư viện.
-- Mỗi app có thiết bị đích, tài khoản/team ký, định danh, IPA nguồn, thời hạn thật và lần thành công gần nhất.
-- Đến 24 giờ sau lần thành công trước, chỉ ký lại nếu đúng iPhone đang kết nối. App còn dưới 24 giờ hoặc chưa xác định hạn được ưu tiên kiểm tra sớm.
-- Không kết nối thì chờ vòng tiếp theo; không đánh dấu thành công. Cùng Wi-Fi cần thiết bị đã ghép đôi, có thể truy cập qua usbmuxd và mạng không chặn giao tiếp giữa các máy.
-- Lỗi ký/cài áp dụng thời gian chờ tăng dần, từ 5 phút đến tối đa 320 phút; **Gia hạn** thủ công bỏ qua thời gian chờ.
-- Sau khi cài lại, chỉ ghi nhận gia hạn thành công nếu profile mới còn hiệu lực và có hạn lớn hơn profile cũ. Apple trả lại hạn cũ thì hiển thị lỗi và thử lại sau.
-- Cài đè giữ nguyên bundle ID và team đã dùng. Không gỡ app trước khi cài lại. Việc giữ dữ liệu còn phụ thuộc app và các entitlement mà tài khoản Apple cho phép.
-- App được thêm bằng MacLoadly mới được tự quản lý; không tự nhập app từ Sideloadly/AltStore. Cần IPA nguồn để ký lại.
-- Nút thùng rác chỉ ngừng quản lý, không gỡ app trên iPhone.
+### Kết nối Wi-Fi
 
-Mac phải thức, app phải chạy và có kết nối Internet đến Apple khi ký. Nếu Mac tắt nhiều ngày đến khi app iPhone hết hạn, mở MacLoadly và kết nối iPhone để thử ký/cài lại.
-Giới hạn tài khoản Apple miễn phí và các entitlement vẫn do Apple quyết định; MacLoadly không bỏ qua chúng.
-Phiên bản đầu loại bỏ app extensions khi ký; IPA mã hóa FairPlay không được hỗ trợ.
+Trong Finder, chọn iPhone và bật **Show this iPhone when on Wi-Fi**. Đặt Mac và iPhone trên cùng mạng rồi bấm **Quét Wi-Fi**. Cho phép MacLoadly truy cập **Local Network** khi macOS hỏi. Có thể sửa quyền trong **System Settings → Privacy & Security → Local Network**.
 
-## Tìm iPhone qua Wi-Fi
+App dò qua usbmuxd và Bonjour. Khi usbmuxd chưa liệt kê thiết bị, MacLoadly có thể kết nối Lockdown trực tiếp bằng ghép đôi đã có. Thiết bị chưa ghép đôi cần kết nối cáp và chọn Trust trong Finder trước khi cài. Thiết bị đang có nhiều đường kết nối chỉ hiện một lần. Khi có Xcode, CoreDevice cung cấp thêm đường kết nối và được ghi rõ trong danh sách. Các nhánh USB và Bonjour dùng API macOS.
 
-Bản 0.4 bổ sung **CoreDevice**: trên Mac đã cài Xcode, app đọc danh sách thiết bị bằng `devicectl` và có thể dùng kết nối Wi-Fi mà Xcode đã ghép đôi, kể cả khi Bonjour/usbmuxd không liệt kê iPhone. Không cần mở giao diện Xcode. Thiết bị có nhãn **Wi-Fi · Xcode/CoreDevice**. Nhánh này dùng Xcode đã cài; app không đóng gói các công cụ Apple đó. Nếu không có Xcode, USB/Bonjour và runtime đóng gói vẫn hoạt động.
+## Ký, cài và gia hạn
 
-Trước khi ký/cài qua CoreDevice, app kết nối lại và kiểm tra đúng UDID, trạng thái ghép đôi và khả năng cài app/DDI. IPA đã ký được giải nén an toàn và cài qua `devicectl`; không gỡ app trước khi cài đè. Chỉ phát hiện được thiết bị chưa đủ để khẳng định cài/gia hạn sẽ thành công. Luồng ký/cài bằng tài khoản Apple thật vẫn cần kiểm chứng.
+- Khi ký lại, app dùng team Apple đang đăng nhập để đăng ký thiết bị, tạo App ID, lấy chứng chỉ và provisioning profile. Có thể nhập chứng chỉ P12 xuất từ Xcode nếu Apple liệt kê chứng chỉ đó trong team. Ký lại yêu cầu IPA chưa mã hóa FairPlay.
+- Chế độ **Dùng chữ ký có sẵn** kiểm tra provisioning profile còn hạn và có UDID thiết bị. Có thể thêm theo dõi app đã cài nếu Bundle ID của IPA khớp app trên thiết bị.
+- MacLoadly kiểm tra gia hạn khi mở app, khi Mac thức dậy và mỗi 5 phút. App được ký lại sau 24 giờ hoặc khi profile còn dưới 24 giờ nếu iPhone đang kết nối. **Gia hạn** thủ công bỏ qua thời gian chờ thử lại.
+- Gia hạn sử dụng IPA nguồn đã lưu, Bundle ID và team cũ. Chỉ ghi nhận thành công nếu thiết bị báo cài xong và profile mới có hạn xa hơn.
+- Đóng cửa sổ vẫn tiếp tục kiểm tra trong menu bar. Chọn **Thoát MacLoadly** sẽ dừng kiểm tra cho đến khi mở lại. Xóa mục khỏi thư viện chỉ dừng theo dõi.
+- Quyền ký, số lượng app, tuổi thọ profile và entitlement phụ thuộc tài khoản Apple. Cài, mở app và gia hạn trên iPhone thật cần được xác minh với tài khoản dùng để ký.
 
-Bản 0.3.1 dò cả USB/usbmuxd và Bonjour `_apple-mobdev2._tcp` trên mạng nội bộ. Bonjour chạy trực tiếp trong app macOS để yêu cầu quyền đúng tên MacLoadly. Nếu iPhone đã ghép đôi với Mac và bật kết nối Wi-Fi trong Finder, không cần cắm cáp mỗi lần sử dụng.
+## Dữ liệu
 
-1. Kết nối Mac và iPhone cùng mạng, mở khóa iPhone.
-2. Khi macOS hỏi quyền **Local Network**, chọn **Allow** cho MacLoadly. Nếu đã từ chối: **System Settings → Privacy & Security → Local Network → MacLoadly**, bật quyền rồi mở lại app.
-3. Bấm **Quét Wi-Fi**. Danh sách hiển thị tên iPhone và kết nối **Wi-Fi** hoặc **USB**.
-4. Chọn iPhone để thêm IPA/gia hạn. Nếu cùng thiết bị xuất hiện qua cả hai kết nối, app gộp thành một mục và ưu tiên USB.
+MacLoadly giữ nguyên định dạng dữ liệu để mở được thư viện từ bản cũ.
 
-Khi usbmuxd không liệt kê iPhone Wi-Fi, app dùng địa chỉ Bonjour để mở kết nối lockdown trực tiếp và kiểm tra đúng UDID/ghép đôi trước khi dùng. Pair record đã đọc từ Mac được lưu trong Keychain để phục vụ kết nối lại, không gửi đến Apple hoặc anisette. App không tự tạo ghép đôi mới qua Wi-Fi.
+- `~/Library/Application Support/NTDLoadly/library.json` lưu app, thiết bị, thời hạn và lịch thử lại.
+- Thư mục `IPAs` giữ bản sao IPA nguồn để dùng khi gia hạn.
+- macOS Keychain lưu phiên Apple, trạng thái 2FA, chứng chỉ và khóa ký, định danh anisette và bản ghi ghép đôi thiết bị.
+- `network-audit.jsonl` ghi tên miền, đường dẫn API và kết quả kiểm tra chính sách mạng. Mật khẩu, mã xác thực và token đi qua luồng xác thực Apple trong Swift.
 
-Thiết bị có nhãn **chưa xác thực ghép đôi** chưa thể cài hoặc tự gia hạn; nếu không đọc được ghép đôi hiện có, kết nối cáp một lần và chọn Trust. Cùng Wi-Fi vẫn có thể bị mạng khách, VPN, tường lửa hoặc quyền Local Network chặn; bản thân việc bật Wi-Fi không bảo đảm thiết bị luôn truy cập được.
+Nút **Bảo vệ dữ liệu cũ** chuyển các phiên hoặc khóa từ file của phiên bản trước vào Keychain. App đọc lại để đối chiếu trước khi xóa file cũ. Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
 
-## Dữ liệu và đăng nhập
+## Mã nguồn
 
-Dữ liệu lúc sử dụng nằm trong `~/Library/Application Support/NTDLoadly/`:
+- `Sources/MacLoadly` chứa giao diện, điều phối thao tác, Keychain và thư viện.
+- `Sources/MacLoadlyCore` chứa xác thực Apple, provisioning, ký IPA, lập lịch và giao tiếp thiết bị.
+- `Sources/MacLoadlyDevice` cung cấp công cụ Swift nhận yêu cầu qua stdin để kiểm tra bộ ký và giao tiếp thiết bị.
 
-- `library.json`: danh sách app, lịch thành công, lần chờ và lỗi gần nhất; ghi nguyên tử.
-- `IPAs/`: bản IPA nguồn riêng, không phụ thuộc file Downloads ban đầu.
-- `Engine/EmLoad/`: metadata ký, certificate công khai/profile và CA TLS. Phiên Apple, dữ liệu 2FA, khóa riêng, P12 và danh tính anisette được giữ trong Keychain.
-- `network-audit.jsonl`: tên miền/API được gọi hoặc sự kiện bị chặn; không ghi query, header, nội dung yêu cầu hoặc tài khoản.
-
-Mật khẩu/mã xác thực đi từ giao diện sang tiến trình Python bằng stdin, không qua argv hay file cấu hình.
-Mật khẩu không được lưu. App macOS đọc/ghi Keychain, gửi snapshot cho tiến trình Python qua pipe, rồi lưu các thay đổi vào Keychain trước khi báo kết quả. Nếu Keychain thất bại thì dừng, không lưu file rõ thay thế. P12 được giải mã trong bộ nhớ, khóa PEM đi vào zsign qua anonymous pipe; không tạo file private key/P12 rõ trên ổ đĩa trong luồng mới.
-Không xuất token hoặc phản hồi đăng nhập thô ra giao diện/log.
-Luồng hiện tại dùng anisette từ `mac-ani.jkcoxson.com`, có thể gửi dữ liệu định danh máy/provisioning khi đăng nhập hoặc gia hạn. Không phải chỉ tải thư viện một lần. Email, mật khẩu/giá trị xác thực, mã 2FA và token đăng nhập chỉ được luồng đã rà soát gửi đến Apple. App hiển thị thông tin này trước khi đăng nhập. Bản 0.5 bổ sung luồng SMS: lấy số tin cậy từ Apple, chọn số đã che bớt, chủ động yêu cầu gửi rồi nhập mã SMS. Luồng này mới được kiểm thử bằng mock, chưa xác minh gửi SMS/đăng nhập thành công với tài khoản thật.
-Nếu từng dùng bản cũ, bấm **Bảo vệ dữ liệu cũ** để chuyển file phiên/khóa sang Keychain. File cũ chỉ được gỡ sau một lần đọc lại Keychain và đối chiếu; không bảo đảm xóa dữ liệu khỏi backup/snapshot của hệ điều hành.
-Không gửi mật khẩu qua chat; nhập trực tiếp trong app.
-
-## Build từ mã nguồn
-
-Máy build cần Xcode/Swift, Python.org framework 3.12 và các dependencies được thiết lập bởi `setup.sh`. Script đóng gói hiện yêu cầu Python.org framework; bản đã tạo dành cho Apple Silicon, macOS 26.0+. Máy chỉ cài/sử dụng app không cần cài bộ công cụ này.
-
-```sh
-cd /Users/nguyenthedat/Documents/study/full-quy/NTDLoadly
-
-# Chỉ cần khi thiết lập lần đầu hoặc thiếu dependencies
-bash scripts/setup.sh
-
-# Build và ký cục bộ
-bash scripts/build.sh
-
-# Kiểm tra chữ ký và mở app
-codesign --verify --deep --strict dist/MacLoadly.app
-open dist/MacLoadly.app
-```
-
-Kết quả build nằm tại `dist/MacLoadly.app`. Khi chỉ cập nhật mã nguồn, có thể chạy lại `build.sh` mà không cần chạy lại `setup.sh`.
-
-`setup.sh` tải engine ở commit cố định, cài dependencies vào `.venv`, tải zsign vào `.runtime`.
-`requirements.lock` ghi lại phiên bản Python packages đã kiểm tra trên Mac này.
-`.engine` và `.venv` chỉ cần cho phát triển/build lại, không cần để chạy bản `.app` đã đóng gói. Script gom runtime, đổi đường dẫn liên kết thư viện native sang đường dẫn tương đối trong app, ký lại và kiểm tra chữ ký. `Contents/Resources/bundle-info.json` ghi kiến trúc, phiên bản Python và macOS tối thiểu theo các thư viện thực tế.
-`build.sh` không cài vào `/Applications` và không tự bật Login Items.
-
-## Tạo file DMG
-
-Sau khi build thành công, chạy trong thư mục dự án:
-
-```sh
-bash scripts/dmg.sh
-```
-
-Kết quả: `dist/MacLoadly.dmg`, chứa app đầy đủ, liên kết Applications và hướng dẫn cài. Script kiểm tra chữ ký trước khi đóng gói, chỉ lấy `.app`, không lấy dữ liệu tài khoản/Keychain/IPA cá nhân và không lấy môi trường phát triển. File DMG cùng tên sẽ được thay thế.
-
-Bạn có thể chép DMG sang Mac tương thích: **Apple Silicon, macOS 26.0+** với bản build hiện tại. Sau khi kéo app vào Applications, máy đích không cần thư mục dự án, Python hoặc Homebrew. Kết nối Apple/anisette vẫn cần Internet. Bản cá nhân chưa có Developer ID/notarization; đóng gói đầy đủ không đồng nghĩa đã được Apple chứng nhận.
-
-## Cài đặt từ DMG và sử dụng
-
-1. Thoát phiên MacLoadly đang chạy bằng menu bar → **Thoát MacLoadly**.
-2. Mở `dist/MacLoadly.dmg`, kéo **MacLoadly → Applications**.
-3. Tháo ổ DMG, rồi mở **MacLoadly** trong Applications. Dùng bản này khi bật Login Items để macOS ghi nhận đúng vị trí app.
-4. Kết nối iPhone bằng cáp, mở khóa và chọn **Trust This Computer**.
-5. Bật **Developer Mode** trên iPhone nếu được yêu cầu.
-6. Trong **Finder → iPhone → General**, bật **Show this iPhone when on Wi-Fi**, bấm **Apply**.
-7. Trong MacLoadly, đọc thông tin kết nối trước khi đăng nhập Apple. Nếu Apple yêu cầu thiết bị tin cậy, nhập mã từ thiết bị đó. Nếu app hiện danh sách số tin cậy, chọn số → **Gửi mã SMS** → nhập mã trong tin nhắn → **Xác nhận**. Không dùng mã tạo thủ công trên Mac cho nhánh SMS.
-8. Chọn đúng iPhone → **Thêm IPA…** → chờ ký và cài hoàn tất.
-9. Bật **Tự gia hạn mỗi 24 giờ** và **Mở MacLoadly khi đăng nhập Mac**. Cho phép trong Login Items nếu macOS yêu cầu.
-
-MacLoadly kiểm tra mỗi 5 phút và khi Mac thức dậy. Mac phải thức, app đang chạy, có Internet và iPhone kết nối được qua USB hoặc Wi-Fi. Đóng cửa sổ vẫn chạy nền; chọn **Thoát MacLoadly** sẽ dừng kiểm tra cho đến khi mở lại. Chọn **Gia hạn ngay** để yêu cầu ký lại thủ công.
-
-Luồng đăng nhập, cài và gia hạn trên iPhone thật chưa được kiểm chứng đầy đủ. Xem [ghi chú bảo mật](SECURITY.md) trước khi dùng tài khoản Apple chính.
-
-## Kiểm tra bản đóng gói
-
-```sh
-codesign --verify --deep --strict dist/MacLoadly.app
-.venv/bin/python scripts/check_bundle.py dist/MacLoadly.app
-```
-
-## Mã nguồn chính
-
-- `Sources/MacLoadly/MacLoadly.swift`: UI, menu bar, Login Items, timer, wake observer, giao tiếp engine.
-- `backend/bridge.py`: đăng nhập, quản lý IPA, khóa tiến trình, cài và gia hạn.
-- `backend/scheduler.py`: chính sách lập lịch độc lập với engine.
-- `Sources/MacLoadly/CredentialVault.swift`: truy cập Keychain bằng Security framework.
-- `backend/hardening.py`, `keychain_store.py`, `network_policy.py`: lớp tương thích Keychain, ký qua pipe và chính sách mạng.
-- `security/engine-manifest.json`: SHA-256 mã nguồn engine đã rà soát, kiểm tra khi build và chạy.
-- `scripts/build.sh`, `bundle_runtime.py`: build và gom toàn bộ runtime/thư viện vào app.
-- `scripts/check_bundle.py`: kiểm tra runtime, imports và liên kết thư viện không phụ thuộc máy build.
-- `scripts/dmg.sh`: tạo bộ cài DMG.
-
-MacLoadly không phải sản phẩm của Sideloadly. Engine bên thứ ba được tải vào `.engine` để dùng riêng,
-không đưa mã nguồn engine vào source của MacLoadly. Nếu phân phối lại cần kiểm tra quyền sử dụng các thành phần upstream.
-
-Tên ứng dụng đã đổi từ NTDLoadly sang MacLoadly. Bundle ID, service Keychain và thư mục dữ liệu người dùng giữ định danh cũ để tiếp tục dùng dữ liệu hiện có; chúng không phụ thuộc vị trí app hoặc mã nguồn.
-
-## Xác thực SMS từ bản 0.5
-
-- Khi Apple trả nhánh `secondaryAuth`, app lấy danh sách số tin cậy bằng API Apple; không giả định ID số điện thoại là `1`.
-- Chỉ hiển thị hai số cuối; chỉ gửi SMS sau khi người dùng chọn số và bấm **Gửi mã SMS**.
-- Chỉ hiện ô nhập mã sau khi Apple trả HTTP thành công cho yêu cầu gửi. Điều này chưa chứng minh SMS đã đến điện thoại.
-- Gửi lại phải cách ít nhất 60 giây; không tự gửi lại, không tự thử lại mật khẩu. Phiên hết hạn sau 10 phút tính từ lúc tạo.
-- Nếu Apple từ chối, app hiển thị mã `E_2FA_HTTP_*` và không giả vờ đã gửi mã. Sau khi mã được chấp nhận, app thực hiện bước đăng nhập cuối để lấy token developer; vẫn có thể thất bại ở bước này.
-- Các endpoint mới chỉ nằm trên `gsa.apple.com`. Token chờ, ID số và thông tin phiên tiếp tục được bảo vệ trong Keychain.
-- Tham khảo giao thức: [SideStore apple-private-apis](https://github.com/SideStore/apple-private-apis/blob/master/icloud-auth/src/client.rs), [FindMy.py](https://github.com/malmeloo/FindMy.py/blob/main/findmy/reports/account.py). Không thay mã nguồn engine đã pin.
-- Chưa thử bằng tài khoản Apple thật; kiểm thử tự động xác nhận payload, che số, chọn ID, chặn gửi sai số, hạn phiên, cooldown và xác nhận mã bằng transport giả.
-
-
-## Thêm IPA từ bản 0.5.1
-
-Bấm **Chọn IPA…** để đọc tên, biểu tượng, Bundle ID và phiên bản. Bước này chưa ký/cài app. Chọn iPhone, đăng nhập rồi bấm **Ký và cài**. Khi lỗi, IPA vẫn được chọn để kiểm tra; không tự gửi lại thao tác thêm IPA.
-
-Mã `E_ADD_READ_IPA` là bước đọc file; `E_ADD_CACHE_IPA` là sao chép thư viện; `E_ADD_PREPARE_SIGNING` là chuẩn bị; `E_ADD_PROVISION` là xin chứng chỉ/profile Apple; `E_ADD_SIGN` là ký; `E_ADD_INSTALL` là cài lên iPhone; `E_ADD_SAVE_RECORD` là lưu dữ liệu quản lý sau cài. Mã này xác định bước thất bại, không tự chứng minh nguyên nhân. IPA mã hóa FairPlay bị chặn trước khi ký.
-
-## Dùng chữ ký có sẵn hoặc chứng chỉ Xcode
-
-- **Cài bằng chữ ký có sẵn** chuyển nguyên IPA đã ký sang iPhone. Profile trong IPA phải còn hạn và chứa đúng UDID. iOS kiểm tra chữ ký khi cài. Sau khi cài thành công, app xuất hiện trong danh sách với trạng thái **Chỉ theo dõi**. Với app đã cài bằng bản cũ, chọn IPA và bấm **Theo dõi app đã cài** để kiểm tra Bundle ID trên iPhone và thêm vào danh sách.
-- Để MacLoadly ký và gia hạn, đăng nhập bằng tài khoản thuộc cùng team với chứng chỉ Xcode. Trong Xcode, mở **Settings → Accounts → Manage Certificates**, xuất danh tính ký kèm khóa riêng dưới dạng `.p12`, rồi chọn **Nhập chứng chỉ Xcode…** trong MacLoadly và nhập mật khẩu file. Bản hiện tại đối chiếu chứng chỉ với team được engine chọn. File chỉ có certificate công khai không đủ để ký.
-- Sau khi nhập, chọn IPA và dùng **Ký bằng chứng chỉ Xcode và cài**. MacLoadly giữ Bundle ID gốc và vẫn xin profile hợp lệ từ Apple. Nếu Apple không còn liệt kê chứng chỉ hoặc profile không chứa chứng chỉ đó, thao tác dừng. MacLoadly dùng lại danh tính đã nhập cho tài khoản này khi gia hạn.
-- Khoá riêng đã nhập được giữ trong Keychain của MacLoadly. File `.p12` bạn xuất là bản sao của khóa ký, nên giữ riêng và không đưa lên Git.
+MacLoadly là dự án cá nhân. Các đường dẫn Keychain và thư viện được duy trì để tương thích dữ liệu hiện có.

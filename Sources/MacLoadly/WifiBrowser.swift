@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 // Native browsing prompts macOS for Local Network permission under MacLoadly's
-// identity, and supplies resolved local addresses to the Python worker.
+// identity and supplies resolved local addresses to the device transport.
 final class WifiBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     private var browser = NetServiceBrowser()
     private var services: [String: NetService] = [:]

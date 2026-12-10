@@ -1,14 +1,8 @@
-# Build output and downloaded runtimes
+# Build output
 /.build/
 /.swiftpm/
-/.venv/
-/.engine/
-/.runtime/
-/dist/
 /build/
 /DerivedData/
-/.venv.packaging-check-held/
-/.engine.packaging-check-held/
 
 # Packaged apps and device binaries
 *.app/
@@ -17,17 +11,6 @@
 *.dSYM/
 *.xcarchive/
 *.xcresult/
-
-# Python caches and test output
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-.coverage.*
-htmlcov/
-*.egg-info/
 
 # Local credentials and signing material
 .env

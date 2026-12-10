@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:MacLoadly}",
+            "name": "Debug MacLoadlyDevice",
+            "target": "MacLoadlyDevice",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug MacLoadlyDevice"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:MacLoadly}",
+            "name": "Release MacLoadlyDevice",
+            "target": "MacLoadlyDevice",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release MacLoadlyDevice"
+        }
+    ]
+}
