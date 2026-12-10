@@ -18,6 +18,11 @@ from network_policy import ANISETTE_HOST, validate_websocket_message
 def safe_error(exc):
     if isinstance(exc, SecurityError):
         return str(exc)
+    if isinstance(exc, RuntimeError) and str(exc) in (
+        "NTDLoadly đang xử lý yêu cầu khác. Vui lòng thử lại.",
+        "MacLoadly đang xử lý yêu cầu khác. Vui lòng thử lại.",
+    ):
+        return "[E_BUSY] Một yêu cầu MacLoadly khác đang chạy. Chờ hoàn tất rồi quét lại."
     # Engine/server errors can contain account identifiers, tokens or response bodies.
     code = re.search(r"Apple error (-?\d+)\b", str(exc))
     if code:

@@ -8,6 +8,7 @@ struct Phone: Decodable, Identifiable {
     var udid: String
     var name: String
     var connection: String
+    var ready: Bool?
     var id: String { udid }
 }
 struct ManagedApp: Decodable, Identifiable {
@@ -40,6 +41,14 @@ enum BackendError: LocalizedError {
 }
 
 enum Backend {
+    static let smokeDataRoot = FileManager.default.temporaryDirectory.appendingPathComponent("MacLoadly-smoke-" + UUID().uuidString)
+    static var isSmokeTest: Bool {
+        CommandLine.arguments.contains("--security-smoke-test") || CommandLine.arguments.contains("--wifi-scan-smoke-test")
+    }
+    static func finishSmokeTest(_ code: Int32) -> Never {
+        try? FileManager.default.removeItem(at: smokeDataRoot)
+        exit(code)
+    }
     static func request(_ request: [String: Any]) async throws -> Data {
         return try await Task.detached(priority: .utility) {
             // Validate bundled resources before loading credentials. Ad hoc signing
@@ -54,18 +63,30 @@ enum Backend {
             }
             let configURL = resources.appendingPathComponent("runtime.json")
             guard let config = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: String],
-                  let python = config["python"] else {
-                throw BackendError.message("Chưa thiết lập engine. Chạy scripts/setup.sh rồi build lại.")
+                  config["mode"] == "bundled", let python = config["python"] else {
+                throw BackendError.message("Thiếu runtime đóng gói trong app. Cài lại bản MacLoadly đầy đủ.")
+            }
+            let pythonURL = resources.appendingPathComponent(python).standardizedFileURL.resolvingSymlinksInPath()
+            guard pythonURL.path.hasPrefix(Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/") else {
+                throw BackendError.message("Đã chặn runtime nằm ngoài gói ứng dụng.")
+            }
+            guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
+                throw BackendError.message("[E_RUNTIME_MISSING] Thiếu worker trong bản app đang mở. Thoát MacLoadly rồi cài lại toàn bộ MacLoadly.app từ DMG mới.")
             }
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: python)
+            process.executableURL = pythonURL
             process.arguments = ["-I", "-B", resources.appendingPathComponent("backend/bridge.py").path]
             var environment: [String: String] = ["HOME": NSHomeDirectory()]
-            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
             environment["PYTHONUNBUFFERED"] = "1"
             environment["EMLOAD_ZSIGN"] = resources.appendingPathComponent("bin/zsign").path
             process.environment = environment
-            let smokeTest = CommandLine.arguments.contains("--security-smoke-test")
+            let smokeTest = isSmokeTest
+            if smokeTest {
+                try FileManager.default.createDirectory(at: smokeDataRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                environment["NTDLOADLY_DATA_DIR"] = smokeDataRoot.path
+                process.environment = environment
+            }
             let vault: [String: Any] = smokeTest ? ["version": 1, "items": [String: Any]()] : try CredentialVault.read()
             let input = try JSONSerialization.data(withJSONObject: ["request": request, "vault": vault])
             let stdin = Pipe(), stdout = Pipe()
@@ -73,7 +94,11 @@ enum Backend {
             process.standardOutput = stdout
             // Engine errors are returned as JSON. Never persist raw auth stderr.
             process.standardError = FileHandle.nullDevice
-            try process.run()
+            do { try process.run() }
+            catch {
+                let failure = error as NSError
+                throw BackendError.message("[E_RUNTIME_LAUNCH_\(failure.code)] Không khởi chạy được worker MacLoadlyEngine. Thoát app và mở lại bản đầy đủ từ Applications hoặc DMG mới.")
+            }
             // A request can include Apple credentials; send via pipe, never argv.
             try stdin.fileHandleForWriting.write(contentsOf: input)
             try stdin.fileHandleForWriting.close()
@@ -111,9 +136,26 @@ enum Backend {
     @Published var diagnostic = ""
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    let wifi = WifiBrowser()
+    private var discoveryRefresh: Task<Void, Never>?
 
     init() {
-        if CommandLine.arguments.contains("--security-smoke-test") { return }
+        if CommandLine.arguments.contains("--security-smoke-test") || CommandLine.arguments.contains("--wifi-scan-smoke-test") { return }
+        wifi.onUpdate = { [weak self] in
+            guard let self else { return }
+            self.objectWillChange.send()
+            self.discoveryRefresh?.cancel()
+            self.discoveryRefresh = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                while self.busy {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if Task.isCancelled { return }
+                }
+                await self.perform("tick", quiet: true)
+            }
+        }
+        wifi.start()
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.perform("tick", quiet: true) }
         }
@@ -128,7 +170,7 @@ enum Backend {
     func apply(_ data: Data) throws {
         library = try JSONDecoder().decode(Library.self, from: data)
         if !(library?.devices.contains(where: { $0.udid == selectedPhone }) ?? false) {
-            selectedPhone = library?.devices.first?.udid ?? ""
+            selectedPhone = library?.devices.first(where: { $0.ready != false })?.udid ?? library?.devices.first?.udid ?? ""
         }
         let failed = library?.apps.filter { !($0.last_error ?? "").isEmpty }.count ?? 0
         message = failed > 0 ? "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới." : "Đã kiểm tra lúc \(Date().formatted(date: .omitted, time: .shortened))"
@@ -143,6 +185,7 @@ enum Backend {
         do {
             var request = fields
             request["action"] = action
+            request["bonjour"] = wifi.endpoints
             let data = try await Backend.request(request)
             try apply(data)
             error = nil
@@ -158,11 +201,11 @@ enum Backend {
         error = nil
         defer { busy = false }
         do {
-            let data = try await Backend.request(["action": "login", "email": email, "password": password, "code": code])
+            let data = try await Backend.request(["action": "login", "email": email, "password": password, "code": code, "bonjour": wifi.endpoints])
             let result = try JSONSerialization.jsonObject(with: data) as? [String: String]
             let status = result?["login_status"]
             if status == "authenticated" {
-                try apply(await Backend.request(["action": "status"]))
+                try apply(await Backend.request(["action": "status", "bonjour": wifi.endpoints]))
             }
             return status
         } catch { self.error = error.localizedDescription; return nil }
@@ -196,7 +239,7 @@ enum Backend {
         busy = true
         defer { busy = false }
         do {
-            let data = try await Backend.request(["action": "doctor"])
+            let data = try await Backend.request(["action": "doctor", "bonjour": wifi.endpoints])
             let object = try JSONSerialization.jsonObject(with: data)
             let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
             diagnostic = String(decoding: pretty, as: UTF8.self)
@@ -259,21 +302,27 @@ struct ContentView: View {
                 Picker("Thiết bị", selection: $model.selectedPhone) {
                     Text("Chọn iPhone / iPad").tag("")
                     ForEach(model.library?.devices ?? []) { phone in
-                        Text("\(phone.name) • \(phone.connection) • \(phone.udid.suffix(6))").tag(phone.udid)
+                        Text("\(phone.name) • \(phone.connection)\(phone.ready == false ? " · chưa xác thực ghép đôi" : "") • \(phone.udid.suffix(6))").tag(phone.udid)
                     }
                 }
+                Button("Quét Wi-Fi") { model.wifi.start(); Task { await model.perform("status") } }.disabled(model.busy)
                 Button("Thêm IPA…", action: model.addIPA)
-                    .disabled(model.busy || model.selectedPhone.isEmpty || model.library?.account.signed_in != true)
+                    .disabled(model.busy || model.selectedPhone.isEmpty || model.library?.account.signed_in != true || model.library?.devices.first(where: { $0.udid == model.selectedPhone })?.ready == false)
                 Button("Gia hạn ngay") { Task { await model.perform("refresh") } }
                     .disabled(model.busy || model.library?.apps.isEmpty != false)
             }
+            Text(model.library?.devices.contains(where: { $0.connection.contains("CoreDevice") }) == true
+                 ? "Đã tìm thấy iPhone qua Xcode/CoreDevice; không cần mở giao diện Xcode."
+                 : model.wifi.message).font(.caption).foregroundStyle(.secondary)
+            Text("Nếu macOS hỏi Local Network, chọn Allow. Có thể kiểm tra tại System Settings → Privacy & Security → Local Network → MacLoadly.")
+                .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(spacing: 12) {
                     if model.library?.apps.isEmpty != false {
                         VStack(spacing: 12) {
                             Image(systemName: "square.stack.3d.up").font(.system(size: 40)).foregroundStyle(.secondary)
                             Text("Chưa có app được quản lý").font(.headline)
-                            Text("Kết nối iPhone bằng cáp, chọn Trust, đăng nhập Apple và thêm IPA.\nĐể dùng Wi-Fi, bật “Show this iPhone when on Wi-Fi” trong Finder.")
+                            Text("Nếu iPhone đã ghép đôi với Mac, cho phép Local Network và bấm Quét Wi-Fi.\nThiết lập lần đầu bằng cáp: chọn Trust và bật “Show this iPhone when on Wi-Fi” trong Finder.")
                                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(30)
                     }
@@ -384,6 +433,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @StateObject private var model = Model()
     @Environment(\.openWindow) private var openWindow
     init() {
+        if CommandLine.arguments.contains("--wifi-scan-smoke-test") {
+            Task { @MainActor in
+                let testModel = Model()
+                for attempt in 1...2 {
+                    testModel.wifi.start()
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    await testModel.perform("status")
+                    if let error = testModel.error {
+                        print("Wi-Fi scan worker test failed: \(error)")
+                        Backend.finishSmokeTest(1)
+                    }
+                    print("GUI Wi-Fi scan \(attempt): worker request OK; empty synthetic vault only")
+                }
+                Backend.finishSmokeTest(0)
+            }
+        }
         if CommandLine.arguments.contains("--security-smoke-test") {
             Task {
                 do {
@@ -393,16 +458,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }
                     print("Signed app → isolated Python → hardened engine round-trip OK; synthetic empty vault only")
-                    exit(0)
+                    Backend.finishSmokeTest(0)
                 } catch {
                     print("Security smoke test failed: \(error.localizedDescription)")
-                    exit(1)
+                    Backend.finishSmokeTest(1)
                 }
             }
         }
     }
     var body: some Scene {
-        Window("MacLoadly", id: "main") { ContentView().environmentObject(model) }
+        Window("MacLoadly", id: "main") { ContentView().environmentObject(model).disabled(Backend.isSmokeTest) }
         MenuBarExtra("MacLoadly", systemImage: "arrow.triangle.2.circlepath") {
             Text(model.busy ? "Đang xử lý…" : model.message)
             Button("Mở MacLoadly") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }

@@ -4,7 +4,7 @@
 Giao diện, thư viện IPA và bộ lập lịch được viết riêng bằng SwiftUI/Python.
 Phần Apple ID, provisioning, ký và cài đặt sử dụng engine [EmLoad](https://github.com/EmCommunity/EmLoad)
 ở commit `5c30bc5132d8c4ffc91b903a6faa763d15a9a3df`, cùng [zsign](https://github.com/zhlynn/zsign).
-Phiên bản 0.2 đã bổ sung bảo vệ Keychain và chính sách mạng; chưa xác minh cài/gia hạn trên thiết bị thực với tài khoản Apple. Xem [kết quả rà soát bảo mật](SECURITY.md) trước khi đăng nhập.
+Phiên bản 0.3 đóng gói đầy đủ Python, engine, dependencies và zsign, đồng thời giữ bảo vệ Keychain và chính sách mạng; chưa xác minh cài/gia hạn trên thiết bị thực với tài khoản Apple. Xem [kết quả rà soát bảo mật](SECURITY.md) trước khi đăng nhập.
 
 ## Mở bản đã build trên Mac này
 
@@ -21,9 +21,8 @@ open dist/MacLoadly.app
 7. Giữ **Tự gia hạn mỗi 24 giờ** bật. Đóng cửa sổ vẫn chạy ở menu bar; **Thoát MacLoadly** sẽ dừng việc kiểm tra cho đến khi mở lại.
 
 App Mac được ký ad hoc trên chính máy này, không sử dụng provisioning profile iOS 7 ngày.
-Không cần app đồng hành trên iPhone. Bản build hiện dùng Python tại `.venv` trong thư mục dự án:
-giữ nguyên vị trí thư mục dự án `NTDLoadly`; nếu di chuyển dự án, chạy build lại.
-Không phải gói phân phối độc lập/notarized cho các Mac khác.
+Không cần app đồng hành trên iPhone. Bản 0.3 chứa Python 3.12, engine, các Python packages, zsign và thư viện native ngay trong `.app`. Máy sử dụng không cần Python, Homebrew, `.venv`, `.engine` hoặc thư mục mã nguồn.
+Bản build hiện tại dành cho **Apple Silicon (arm64), macOS 26.0 trở lên**; chưa phải universal binary cho Intel. App ký ad hoc, chưa được Apple notarize.
 
 ## Cơ chế tự gia hạn
 
@@ -40,6 +39,23 @@ Không phải gói phân phối độc lập/notarized cho các Mac khác.
 Mac phải thức, app phải chạy và có kết nối Internet đến Apple khi ký. Nếu Mac tắt nhiều ngày đến khi app iPhone hết hạn, mở MacLoadly và kết nối iPhone để thử ký/cài lại.
 Giới hạn tài khoản Apple miễn phí và các entitlement vẫn do Apple quyết định; MacLoadly không bỏ qua chúng.
 Phiên bản đầu loại bỏ app extensions khi ký; IPA mã hóa FairPlay không được hỗ trợ.
+
+## Tìm iPhone qua Wi-Fi
+
+Bản 0.4 bổ sung **CoreDevice**: trên Mac đã cài Xcode, app đọc danh sách thiết bị bằng `devicectl` và có thể dùng kết nối Wi-Fi mà Xcode đã ghép đôi, kể cả khi Bonjour/usbmuxd không liệt kê iPhone. Không cần mở giao diện Xcode. Thiết bị có nhãn **Wi-Fi · Xcode/CoreDevice**. Nhánh này dùng Xcode đã cài; app không đóng gói các công cụ Apple đó. Nếu không có Xcode, USB/Bonjour và runtime đóng gói vẫn hoạt động.
+
+Trước khi ký/cài qua CoreDevice, app kết nối lại và kiểm tra đúng UDID, trạng thái ghép đôi và khả năng cài app/DDI. IPA đã ký được giải nén an toàn và cài qua `devicectl`; không gỡ app trước khi cài đè. Chỉ phát hiện được thiết bị chưa đủ để khẳng định cài/gia hạn sẽ thành công. Luồng ký/cài bằng tài khoản Apple thật vẫn cần kiểm chứng.
+
+Bản 0.3.1 dò cả USB/usbmuxd và Bonjour `_apple-mobdev2._tcp` trên mạng nội bộ. Bonjour chạy trực tiếp trong app macOS để yêu cầu quyền đúng tên MacLoadly. Nếu iPhone đã ghép đôi với Mac và bật kết nối Wi-Fi trong Finder, không cần cắm cáp mỗi lần sử dụng.
+
+1. Kết nối Mac và iPhone cùng mạng, mở khóa iPhone.
+2. Khi macOS hỏi quyền **Local Network**, chọn **Allow** cho MacLoadly. Nếu đã từ chối: **System Settings → Privacy & Security → Local Network → MacLoadly**, bật quyền rồi mở lại app.
+3. Bấm **Quét Wi-Fi**. Danh sách hiển thị tên iPhone và kết nối **Wi-Fi** hoặc **USB**.
+4. Chọn iPhone để thêm IPA/gia hạn. Nếu cùng thiết bị xuất hiện qua cả hai kết nối, app gộp thành một mục và ưu tiên USB.
+
+Khi usbmuxd không liệt kê iPhone Wi-Fi, app dùng địa chỉ Bonjour để mở kết nối lockdown trực tiếp và kiểm tra đúng UDID/ghép đôi trước khi dùng. Pair record đã đọc từ Mac được lưu trong Keychain để phục vụ kết nối lại, không gửi đến Apple hoặc anisette. App không tự tạo ghép đôi mới qua Wi-Fi.
+
+Thiết bị có nhãn **chưa xác thực ghép đôi** chưa thể cài hoặc tự gia hạn; nếu không đọc được ghép đôi hiện có, kết nối cáp một lần và chọn Trust. Cùng Wi-Fi vẫn có thể bị mạng khách, VPN, tường lửa hoặc quyền Local Network chặn; bản thân việc bật Wi-Fi không bảo đảm thiết bị luôn truy cập được.
 
 ## Dữ liệu và đăng nhập
 
@@ -59,7 +75,7 @@ Không gửi mật khẩu qua chat; nhập trực tiếp trong app.
 
 ## Build từ mã nguồn
 
-Yêu cầu macOS 13+, Xcode/Swift và Python 3.12; đã build trên Apple silicon.
+Máy build cần Xcode/Swift, Python.org framework 3.12 và các dependencies được thiết lập bởi `setup.sh`. Script đóng gói hiện yêu cầu Python.org framework; bản đã tạo dành cho Apple Silicon, macOS 26.0+. Máy chỉ cài/sử dụng app không cần cài bộ công cụ này.
 
 ```sh
 cd /Users/nguyenthedat/Documents/study/full-quy/NTDLoadly
@@ -79,7 +95,7 @@ Kết quả build nằm tại `dist/MacLoadly.app`. Khi chỉ cập nhật mã n
 
 `setup.sh` tải engine ở commit cố định, cài dependencies vào `.venv`, tải zsign vào `.runtime`.
 `requirements.lock` ghi lại phiên bản Python packages đã kiểm tra trên Mac này.
-Không xóa `.engine` hoặc `.venv` sau khi build. zsign được chép vào app.
+`.engine` và `.venv` chỉ cần cho phát triển/build lại, không cần để chạy bản `.app` đã đóng gói. Script gom runtime, đổi đường dẫn liên kết thư viện native sang đường dẫn tương đối trong app, ký lại và kiểm tra chữ ký. `Contents/Resources/bundle-info.json` ghi kiến trúc, phiên bản Python và macOS tối thiểu theo các thư viện thực tế.
 `build.sh` không cài vào `/Applications` và không tự bật Login Items.
 
 ## Tạo file DMG
@@ -87,20 +103,12 @@ Không xóa `.engine` hoặc `.venv` sau khi build. zsign được chép vào ap
 Sau khi build thành công, chạy trong thư mục dự án:
 
 ```sh
-mkdir -p .runtime/dmg-stage
-ditto dist/MacLoadly.app .runtime/dmg-stage/MacLoadly.app
-ln -sfn /Applications .runtime/dmg-stage/Applications
-
-hdiutil create \
-  -volname "MacLoadly" \
-  -srcfolder .runtime/dmg-stage \
-  -format UDZO \
-  -ov dist/MacLoadly.dmg
+bash scripts/dmg.sh
 ```
 
-Kết quả: `dist/MacLoadly.dmg`. Tùy chọn `-ov` ghi đè file DMG cùng tên nếu đã có.
+Kết quả: `dist/MacLoadly.dmg`, chứa app đầy đủ, liên kết Applications và hướng dẫn cài. Script kiểm tra chữ ký trước khi đóng gói, chỉ lấy `.app`, không lấy dữ liệu tài khoản/Keychain/IPA cá nhân và không lấy môi trường phát triển. File DMG cùng tên sẽ được thay thế.
 
-DMG hiện chỉ đóng gói `.app`, chưa kèm Python và engine thành một bộ độc lập. App vẫn sử dụng `.venv` và `.engine` tại đường dẫn dự án lúc build. Giữ nguyên vị trí thư mục dự án `NTDLoadly`; nếu di chuyển, cần build lại. Không thể chỉ gửi DMG này sang Mac khác và kỳ vọng chạy ngay.
+Bạn có thể chép DMG sang Mac tương thích: **Apple Silicon, macOS 26.0+** với bản build hiện tại. Sau khi kéo app vào Applications, máy đích không cần thư mục dự án, Python hoặc Homebrew. Kết nối Apple/anisette vẫn cần Internet. Bản cá nhân chưa có Developer ID/notarization; đóng gói đầy đủ không đồng nghĩa đã được Apple chứng nhận.
 
 ## Cài đặt từ DMG và sử dụng
 
@@ -123,10 +131,13 @@ Luồng đăng nhập, cài và gia hạn trên iPhone thật chưa được ki�
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
 codesign --verify --deep --strict dist/MacLoadly.app
+.venv/bin/python scripts/check_bundle.py dist/MacLoadly.app
 ```
 
-27 kiểm thử bao gồm lịch gia hạn, thất bại từng app, khóa trong pipe, ký IPA giả bằng zsign thật,
+41 kiểm thử bao gồm lịch gia hạn, thất bại từng app, khóa trong pipe, ký IPA giả bằng zsign thật,
 lưu phiên/khóa qua engine thật không ghi file rõ, migration hai bước, phát hiện sửa engine, chặn URL/redirect/proxy/tắt TLS và lọc lỗi nhạy cảm.
+Kiểm thử Wi-Fi bao gồm gộp thiết bị, ưu tiên USB, dùng địa chỉ Bonjour native, giới hạn địa chỉ nội bộ, cache kết quả, từ chối sai UDID và không tự ghép đôi khi thiếu pair record.
+Kiểm thử CoreDevice bao gồm đọc JSON, lọc nền tảng/UDID, kiểm tra khả năng cài, thiếu Xcode, giải nén IPA giữ executable/symlink và từ chối đường dẫn thoát thư mục. Đã xác nhận bộ dò CoreDevice nhận iPhone thực tế và preflight kết nối/cài thành công; chưa cài một IPA thật trong kiểm tra này.
 Kiểm thử Keychain riêng sử dụng keychain tạm, không sử dụng keychain/tài khoản iCloud của bạn:
 
 ```sh
@@ -147,9 +158,11 @@ Tại thời điểm kiểm tra chưa có iPhone kết nối và chưa đăng nh
 - `Sources/MacLoadly/CredentialVault.swift`: truy cập Keychain bằng Security framework.
 - `backend/hardening.py`, `keychain_store.py`, `network_policy.py`: lớp tương thích Keychain, ký qua pipe và chính sách mạng.
 - `security/engine-manifest.json`: SHA-256 mã nguồn engine đã rà soát, kiểm tra khi build và chạy.
-- `scripts/`: thiết lập và đóng gói app.
+- `scripts/build.sh`, `bundle_runtime.py`: build và gom toàn bộ runtime/thư viện vào app.
+- `scripts/check_bundle.py`: kiểm tra runtime, imports và liên kết thư viện không phụ thuộc máy build.
+- `scripts/dmg.sh`: tạo bộ cài DMG.
 
 MacLoadly không phải sản phẩm của Sideloadly. Engine bên thứ ba được tải vào `.engine` để dùng riêng,
 không đưa mã nguồn engine vào source của MacLoadly. Nếu phân phối lại cần kiểm tra quyền sử dụng các thành phần upstream.
 
-Tên ứng dụng đã đổi từ NTDLoadly sang MacLoadly. Bundle ID, service Keychain và thư mục dữ liệu giữ định danh cũ để tiếp tục dùng dữ liệu hiện có.
+Tên ứng dụng đã đổi từ NTDLoadly sang MacLoadly. Bundle ID, service Keychain và thư mục dữ liệu người dùng giữ định danh cũ để tiếp tục dùng dữ liệu hiện có; chúng không phụ thuộc vị trí app hoặc mã nguồn.

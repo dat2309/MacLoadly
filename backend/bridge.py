@@ -25,6 +25,7 @@ os.environ["EMLOAD_DATA_DIR"] = str(ROOT / "Engine")
 os.environ["EMLOAD_CONNECTION"] = "auto"
 STATE = ROOT / "library.json"
 VAULT = None
+DISCOVERY = None
 
 
 def read_state():
@@ -64,7 +65,12 @@ def devices():
             continue
         if serial in unique and unique[serial]["connection"] == "USB":
             continue
-        unique[serial] = {"udid": serial, "name": "iPhone / iPad", "connection": row.get("connection_type") or "Unknown"}
+        connection = "Wi-Fi" if row.get("connection_type") == "Network" else (row.get("connection_type") or "Unknown")
+        if row.get("source") == "CoreDevice":
+            connection += " · Xcode/CoreDevice"
+        unique[serial] = {"udid": serial, "name": row.get("name") or "iPhone / iPad",
+                          "connection": connection,
+                          "ready": row.get("paired", True)}
     return list(unique.values())
 
 
@@ -73,6 +79,8 @@ def snapshot(state):
     try:
         connected = devices()
         device_error = ""
+        if not connected and DISCOVERY is not None and DISCOVERY.warning:
+            device_error = DISCOVERY.warning + " Kiểm tra quyền Local Network cho MacLoadly và mở khóa iPhone."
     except Exception as exc:
         connected, device_error = [], "Kết nối iPhone: " + safe_error(exc)
     try:
@@ -90,6 +98,8 @@ def entry_id(result):
 
 def install(state, request):
     from emload import ipa, sideload
+    if DISCOVERY is not None:
+        DISCOVERY.prepare(request["udid"])
     source = Path(request["ipa"]).resolve(strict=True)
     info = ipa.inspect(str(source))
     if info.get("encrypted"):
@@ -124,13 +134,15 @@ def refresh(state, force=False, selected=None):
     from emload import sideload, registry
     if not state["apps"] or (not force and not state["automatic"]):
         return snapshot(state)
-    connected = [row["udid"] for row in devices()]
+    connected = [row["udid"] for row in devices() if row.get("ready", True)]
     for entry in state["apps"]:
         if selected and entry["id"] != selected:
             continue
         if not eligible(entry, connected, now(), force):
             continue
         try:
+            if DISCOVERY is not None:
+                DISCOVERY.prepare(entry["udid"])
             old_expiry = parse_date(entry.get("expires_at"))
             result = sideload.refresh_record(entry)
             latest = registry.get(result["bundle_id"]) or {}
@@ -209,7 +221,7 @@ def dispatch(request):
 
 
 def main():
-    global VAULT
+    global VAULT, DISCOVERY
     try:
         message = json.load(sys.stdin)
         if not isinstance(message, dict) or "request" not in message or "vault" not in message:
@@ -225,13 +237,16 @@ def main():
                 from hardening import install as install_hardening
                 manifest = Path(__file__).resolve().parent.parent / "security/engine-manifest.json"
                 VAULT = install_hardening(ROOT, message["vault"], manifest)
+                from wifi_devices import install as install_discovery
+                DISCOVERY = install_discovery(VAULT, ROOT)
+                DISCOVERY.configure(request.get("bonjour", []))
                 result = dispatch(request)
         reply = {"ok": True, "data": result}
         if VAULT.dirty:
             reply["vault"] = VAULT._state
         print(json.dumps(reply, ensure_ascii=False, default=str))
     except Exception as exc:
-        reply = {"ok": False, "error": safe_error(exc)}
+        reply = {"ok": False, "error": safe_error(exc), "error_kind": type(exc).__module__ + "." + type(exc).__name__}
         if VAULT is not None and VAULT.dirty:
             reply["vault"] = VAULT._state
         print(json.dumps(reply, ensure_ascii=False))

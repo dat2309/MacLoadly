@@ -1,4 +1,4 @@
-# Phạm vi bảo vệ của MacLoadly 0.2
+# Phạm vi bảo vệ của MacLoadly 0.3
 
 Rà soát ngày 10/12/2026, trước khi sử dụng tài khoản Apple thật. Không phải chứng nhận an toàn, kiểm toán độc lập hay pentest toàn bộ dependencies.
 
@@ -19,17 +19,21 @@ Rà soát ngày 10/12/2026, trước khi sử dụng tài khoản Apple thật. 
 | `gsa.apple.com` | SRP, giá trị xác thực từ mật khẩu, 2FA, token phiên và provisioning máy | Chỉ 5 API đã liệt kê trong code, HTTPS/443 |
 | `developerservices2.apple.com` | Token developer, CSR công khai, đăng ký thiết bị/App ID, certificate và profile | Chỉ API cần cho provisioning; không cho gọi API xóa App ID tùy ý |
 | `mac-ani.jkcoxson.com` | Định danh máy ngẫu nhiên, `adi_pb`, `spim`, `ptm`, `tk` của giao thức provisioning, lấy anisette headers | HTTPS/WSS, đúng route và cấu trúc dữ liệu; không gửi email/mật khẩu/mã 2FA/token tài khoản trong luồng được rà soát |
-| iPhone qua usbmuxd | IPA đã ký, thao tác cài và thông tin thiết bị | USB hoặc mạng nội bộ đã ghép đôi |
+| iPhone qua usbmuxd hoặc TCP nội bộ | IPA đã ký, thao tác cài và thông tin thiết bị | USB hoặc địa chỉ Bonjour nội bộ, kiểm tra ghép đôi và UDID trước khi dùng |
 
 `ptm`/`tk` là dữ liệu của giao thức provisioning; không nên gọi toàn bộ dữ liệu gửi sang anisette là “không có token”. Chúng khác token đăng nhập tài khoản Apple. Dịch vụ cũng nhìn thấy IP của Mac và thời điểm kết nối.
 
 Các lời gọi HTTP của engine đi qua kiểm tra exact host/path/method, TLS bắt buộc, tắt redirects/proxy. Không dùng fallback tự động sang dịch vụ anisette khác. Gửi header tài khoản Apple hay trường ngoài schema đến anisette bị chặn. Nhật ký chỉ ghi host, method, path cố định hoặc sự kiện `blocked`.
 
+Bản 0.3.1 thêm Bonjour native để dò iPhone với quyền Local Network của MacLoadly. Địa chỉ từ Bonjour chỉ được dùng khi là IP nội bộ unicast và cổng lockdown 62078; không quét dải IP. Pair record thiết bị được lấy từ ghép đôi Mac hiện có và giữ trong Keychain. Dò thiết bị không tạo ghép đôi mới; thiết bị chưa xác thực không được tự gia hạn. Thư viện lockdown có thể cần file PEM tạm để thiết lập TLS thiết bị; giới hạn không tạo file khóa rõ ở phần ký IPA không đồng nghĩa mọi thư viện TLS đều xử lý khóa hoàn toàn trong bộ nhớ.
+
+Bản 0.4 có nhánh CoreDevice tùy chọn trên máy có Xcode. Chỉ gọi công cụ Apple hiện có để lấy JSON thiết bị, kết nối/preflight và cài app đã ký. Không truyền vault, mật khẩu hay token Apple cho `devicectl`; file JSON tạm được xóa sau yêu cầu. Nhánh này không chịu HTTP allowlist Python và dùng dịch vụ ghép đôi/transport do Apple quản lý. Không sao chép công cụ Xcode vào DMG và không thay đổi ghép đôi. Trước khi cài phải khớp UDID, paired và capability installapp; không tự gỡ app khi lỗi. Giải nén IPA chặn đường dẫn/symlink ra ngoài thư mục tạm.
+
 GitHub/PyPI vẫn được dùng **khi setup/build**, có thể theo CDN/redirect của nhà cung cấp trong bước này. Policy runtime không áp dụng cho pip/git hay mọi chương trình trên Mac.
 
 ## Bằng chứng đã có
 
-- 27 kiểm thử tự động đạt, gồm policy mạng, migration không mất dữ liệu, engine thật với token giả, không ghi bí mật giả ra file và ký IPA tổng hợp bằng zsign 1.1.3.
+- 41 kiểm thử tự động đạt, gồm policy mạng, migration không mất dữ liệu, engine thật với token giả, ký IPA tổng hợp bằng zsign 1.1.3, Wi-Fi và CoreDevice.
 - Security framework ghi/đọc/cập nhật thành công trong keychain tạm riêng; keychain test được xóa sau khi kiểm tra.
 - Probe HTTPS không có tài khoản tới `/v3/client_info` trả HTTP 200; audit chỉ ghi host/method/path. Không gửi Apple ID, password, 2FA hoặc session thật.
 - Build app và kiểm tra `codesign --verify --deep --strict`/Info.plist thành công.
@@ -39,7 +43,7 @@ GitHub/PyPI vẫn được dùng **khi setup/build**, có thể theo CDN/redirec
 
 - Chưa đăng nhập Apple thật, chưa kiểm tra toàn bộ lưu lượng đăng nhập/provisioning trên thiết bị thực, chưa xác minh SMS/Wi-Fi/gia hạn thật. Không thể suy ra tài khoản chính “an toàn tuyệt đối” từ các kiểm thử trên.
 - Allowlist là lớp bảo vệ các call site đã rà soát, **không phải firewall của hệ điều hành**. Python dependencies/native libraries, Python interpreter, công cụ zsign và máy Mac vẫn thuộc chuỗi tin cậy. Manifest không kiểm toán/harden toàn bộ hơn 100 Python packages và không ngăn mọi hành vi của code độc hại cùng tiến trình.
-- `.venv`/engine vẫn nằm trong workspace có quyền ghi của tài khoản macOS. Chữ ký ad hoc và manifest phát hiện thay đổi nhất định; không tạo danh tính nhà phát triển đáng tin cậy như Developer ID/notarization và không chống hoàn toàn việc kẻ có quyền trên Mac thay cả app.
+- Bản 0.3 nhúng interpreter, engine, packages và thư viện native trong app; không sử dụng `.venv`/engine bên ngoài khi chạy. Không đóng gói Keychain, token hoặc IPA cá nhân. Chữ ký ad hoc và manifest phát hiện thay đổi nhất định; không tạo danh tính nhà phát triển đáng tin cậy như Developer ID/notarization và không chống hoàn toàn việc kẻ có quyền trên Mac thay cả app.
 - Keychain giảm nguy cơ đọc token bằng cách mở file; không bảo vệ tuyệt đối trước malware chạy với quyền người dùng, root, debugger/keylogger hoặc việc người dùng cấp quyền Keychain cho phần mềm giả mạo.
 - Bí mật tồn tại trong bộ nhớ app/Python/zsign trong lúc dùng. Không cam kết zeroization hoàn toàn hay bảo vệ mọi trường hợp swap/crash dump của hệ điều hành.
 - Đăng xuất xóa phiên cục bộ khỏi vault; không bảo đảm Apple thu hồi token từ xa. Khóa ký còn được giữ trong Keychain để không làm hỏng các app đã ký.
