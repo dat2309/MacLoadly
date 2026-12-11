@@ -99,7 +99,7 @@ public enum IPASigner {
                              progress: ((Step) -> Void)? = nil) throws {
         let preview = try IPAInspection.preview(source) { progress?(.readingSource($0)) }
         guard preview.encrypted != true else {
-            throw EngineFailure("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại.")
+            throw EngineFailure("IPA bị mã hóa FairPlay, không thể ký lại.")
         }
         progress?(.checkingProfile)
         let profile = try IPAInspection.verifiedProfile(profileData)
@@ -359,7 +359,7 @@ public enum IPASigner {
         return (completed, total)
     }
 
-    private static let invalidProfile = EngineFailure("[E_SIGN_PROFILE] Provisioning profile không khớp Bundle ID, team hoặc chứng chỉ ký.")
-    private static let invalidBundle = EngineFailure("[E_SIGN_BUNDLE] Không đọc được cấu trúc app để ký IPA.")
-    private static let invalidOutput = EngineFailure("[E_SIGN] Không tạo được file IPA đã ký.")
+    private static let invalidProfile = EngineFailure("Provisioning profile không khớp Bundle ID, team hoặc chứng chỉ ký.")
+    private static let invalidBundle = EngineFailure("Không đọc được cấu trúc app để ký IPA.")
+    private static let invalidOutput = EngineFailure("Không tạo được file IPA đã ký.")
 }

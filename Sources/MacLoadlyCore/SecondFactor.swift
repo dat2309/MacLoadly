@@ -275,18 +275,18 @@ public struct SecondFactor {
 
         var errorDescription: String? {
             switch self {
-            case .expired: return "[E_2FA_EXPIRED] Phiên xác thực hết hạn. Đóng cửa sổ và đăng nhập lại."
-            case .account: return "[E_2FA_ACCOUNT] Email không khớp phiên xác thực đang chờ."
-            case .state: return "[E_2FA_STATE] Phiên này chưa ở bước xác thực đã chọn."
+            case .expired: return "Phiên xác thực hết hạn. Đóng cửa sổ và đăng nhập lại."
+            case .account: return "Email không khớp phiên xác thực đang chờ."
+            case .state: return "Phiên này chưa ở bước xác thực đã chọn."
             case .code: return "Mã xác thực phải gồm 6 chữ số."
-            case .phone: return "[E_2FA_PHONE] Chỉ được chọn một số tin cậy Apple đã trả về."
-            case .cooldown: return "[E_2FA_COOLDOWN] Chờ hết thời gian đếm ngược trước khi gửi lại mã SMS."
-            case .unsupported: return "[E_2FA_UNSUPPORTED] Apple yêu cầu một bước xác minh khác mà MacLoadly chưa hỗ trợ."
-            case .noPhones: return "[E_2FA_NO_PHONE] Không lấy được số điện thoại tin cậy từ Apple."
-            case .phoneFormat: return "[E_2FA_PHONE_LIST] Apple không trả danh sách số tin cậy ở định dạng hỗ trợ."
-            case .rejected: return "[E_2FA_REJECTED] Apple không chấp nhận yêu cầu hoặc mã xác thực."
-            case .smsHTTP(let status): return "[E_2FA_HTTP_\(status)] Apple từ chối yêu cầu xác thực."
-            case .trustedHTTP(let status): return "[E_APPLE_HTTP_\(status)] Apple chưa gửi mã tới thiết bị tin cậy."
+            case .phone: return "Chỉ được chọn một số tin cậy Apple đã trả về."
+            case .cooldown: return "Chờ hết thời gian đếm ngược trước khi gửi lại mã SMS."
+            case .unsupported: return "Apple yêu cầu một bước xác minh khác mà MacLoadly chưa hỗ trợ."
+            case .noPhones: return "Không lấy được số điện thoại tin cậy từ Apple."
+            case .phoneFormat: return "Apple không trả danh sách số tin cậy ở định dạng hỗ trợ."
+            case .rejected: return "Apple không chấp nhận yêu cầu hoặc mã xác thực."
+            case .smsHTTP: return "Apple từ chối yêu cầu xác thực."
+            case .trustedHTTP: return "Apple chưa gửi mã tới thiết bị tin cậy."
             case .apple(let code): return "Apple từ chối thao tác (mã \(code))."
             }
         }

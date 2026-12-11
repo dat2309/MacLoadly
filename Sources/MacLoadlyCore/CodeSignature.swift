@@ -59,7 +59,7 @@ struct CodeSignature {
 
     private init(key: SecKey, certificate: SecCertificate, certificates: [SecCertificate], intermediate: Data?) throws {
         guard SigningKey.matches(key, certificate) else {
-            throw EngineFailure("[E_SIGN_KEY] Khóa riêng không khớp với chứng chỉ.")
+            throw EngineFailure("Khóa riêng không khớp với chứng chỉ.")
         }
         self.key = key
         self.certificate = certificate
@@ -116,11 +116,11 @@ struct CodeSignature {
         try Self.check(unsafeBitCast(add, to: AddSignature.self)(signer, code, 0, sign, nil))
     }
 
-    private static let unavailable = EngineFailure("[E_SIGN] macOS chưa cung cấp API ký cần thiết.")
+    private static let unavailable = EngineFailure("macOS chưa cung cấp API ký cần thiết.")
 
     private static func check(_ status: OSStatus) throws {
         guard status == errSecSuccess else {
-            throw EngineFailure("[E_SIGN] macOS không ký được mã của IPA (mã \(status)).")
+            throw EngineFailure("macOS không ký được mã của IPA (mã \(status)).")
         }
     }
 }

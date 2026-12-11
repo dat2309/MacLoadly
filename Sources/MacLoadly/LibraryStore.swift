@@ -16,6 +16,7 @@ struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
     var last_error: String?
     var device_name: String? = nil
     var team_id: String? = nil
+    var signing_account: String? = nil
     var icon: String? = nil
 
     static func decodeIcon(_ icon: String?) -> Data? {
@@ -31,6 +32,13 @@ struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
         guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty, name != "iPhone / iPad" else { return nil }
         return name
+    }
+
+    func installationDevice(in connectedDevices: [Phone]) -> (phone: Phone?, name: String) {
+        let key = RenewalPolicy.deviceKey(udid)
+        let phone = connectedDevices.first { RenewalPolicy.deviceKey($0.udid) == key }
+        let name = Self.knownDeviceName(phone?.name) ?? Self.knownDeviceName(device_name) ?? "Thiết bị"
+        return (phone, name)
     }
 }
 
@@ -139,7 +147,7 @@ struct LibraryStore: Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .invalidLibrary: return "[E_LIBRARY_FORMAT] Không đọc được dữ liệu trong library.json."
+            case .invalidLibrary: return "Không đọc được dữ liệu trong library.json."
             }
         }
     }

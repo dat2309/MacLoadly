@@ -21,7 +21,7 @@ enum SigningKey {
         var items: CFArray?
         if SecItemImport(pem as CFData, nil, &format, &type, [], nil, nil, &items) == errSecSuccess,
            let key = (items as? [SecKey])?.first { return key }
-        throw EngineFailure("[E_SIGN_KEY] Không đọc được khóa riêng đã lưu.")
+        throw EngineFailure("Không đọc được khóa riêng đã lưu.")
     }
 
     static func certificate(_ bytes: Data) -> SecCertificate? {
@@ -82,7 +82,7 @@ enum SigningKey {
 
     private static let rsaOID = Data([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01])
     private static let ecOID = Data([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])
-    private static let requestError = EngineFailure("[E_CERT_KEY] Không tạo được yêu cầu chứng chỉ.")
+    private static let requestError = EngineFailure("Không tạo được yêu cầu chứng chỉ.")
 }
 
 private enum DER {

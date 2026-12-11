@@ -8,14 +8,20 @@ public enum RenewalPolicy {
         let expires_at: String?
     }
 
-    private static let automaticRenewalWindow: TimeInterval = 72 * 60 * 60
+    private static let automaticRenewalWindow: TimeInterval = 48 * 60 * 60
+    private static let manualRenewalWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    public static func permitsManualRenewal(expiration: Date?, now: Date = Date()) -> Bool {
+        guard let expiration else { return true }
+        return expiration.timeIntervalSince(now) <= manualRenewalWindow
+    }
 
     public static func isEligible(
         _ record: Record, connected: [String], force: Bool, now: Date = Date()
     ) throws -> Bool {
         guard force || record.enabled != false else { return false }
         guard connected.contains(where: { deviceKey($0) == deviceKey(record.udid) }) else { return false }
-        if force { return true }
+        if force { return permitsManualRenewal(expiration: try? date(record.expires_at), now: now) }
         if let retry = try date(record.retry_after), now < retry { return false }
         guard let expiry = try date(record.expires_at) else { return false }
         return expiry.timeIntervalSince(now) < automaticRenewalWindow

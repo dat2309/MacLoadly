@@ -4,10 +4,13 @@ import MacLoadlyCore
 
 struct RenewalProgress: Equatable, Sendable {
     enum Stage: Equatable, Sendable {
+        case queued
+        case starting
         case checkingDevice
         case readingIPA(IPAInspection.InspectionStep)
         case checkingCompatibility
         case preparingDevice
+        case waitingForProvisioning
         case provisioning(AppleProvisioning.Step)
         case checkingNewExpiry
         case retiringPreviousProfile
@@ -39,10 +42,13 @@ struct RenewalProgress: Equatable, Sendable {
 
         private var display: (label: String, percent: Int) {
             switch self {
+            case .queued: return ("Đang chờ gia hạn", 0)
+            case .starting: return ("Đang chuẩn bị gia hạn…", 0)
             case .checkingDevice: return ("Đang kiểm tra kết nối iPhone…", 0)
             case .readingIPA(let step): return Self.inspectionDisplay(step, from: 10, to: 17)
             case .checkingCompatibility: return ("Đang kiểm tra IPA có phù hợp với thiết bị…", 18)
             case .preparingDevice: return ("Đang chuẩn bị iPhone…", 20)
+            case .waitingForProvisioning: return ("Đang chờ lấy hồ sơ ký từ Apple…", 25)
             case .provisioning(let step):
                 switch step {
                 case .selectingAccount: return ("Đang xác định tài khoản ký…", 30)
@@ -181,7 +187,54 @@ struct RenewalProgress: Equatable, Sendable {
     }
 }
 
-final class NativeBackend {
+private final class RenewalReporter: @unchecked Sendable {
+    private let appID: String?
+    private let publish: (@Sendable (RenewalProgress) -> Void)?
+    private let lock = NSLock()
+    private var lastProgress: RenewalProgress?
+    private var lastErrorCode: String?
+
+    init(appID: String? = nil, publish: (@Sendable (RenewalProgress) -> Void)? = nil) {
+        self.appID = appID
+        self.publish = publish
+    }
+
+    var hasProgress: Bool { appID != nil && publish != nil }
+    var installationErrorCode: String? { lock.withLock { lastErrorCode } }
+
+    func report(_ stage: RenewalProgress.Stage, percent: Int? = nil) {
+        lock.withLock {
+            if let code = stage.installationErrorCode { lastErrorCode = code }
+            guard let appID, let publish else { return }
+            let update = RenewalProgress(
+                appID: appID, stage: stage, percent: max(lastProgress?.percent ?? 0, percent ?? stage.percent))
+            guard update != lastProgress else { return }
+            lastProgress = update
+            publish(update)
+        }
+    }
+
+    func reportInstallation(_ update: NativeDeviceTransport.InstallProgress) {
+        switch update {
+        case .openingInstallServices:
+            report(.openingInstallServices)
+        case .transferring(let sent, let total):
+            let transferred = Int(100 * RenewalProgress.transferFraction(sent: sent, total: total))
+            report(.transferring(transferred), percent: RenewalProgress.transferPercent(sent: sent, total: total))
+        case .deviceInstall(let step, let percent):
+            report(.confirmingInstall(step, percent), percent: percent.map(RenewalProgress.deviceInstallPercent))
+        case .cleaningStagedIPA:
+            report(.cleaningStagedIPA)
+        case .coreDevice(let step):
+            report(.coreDevice(step))
+        }
+    }
+}
+
+actor NativeBackend {
+    private static let deviceWork = DispatchQueue(label: "MacLoadly.device-work", qos: .utility, attributes: .concurrent)
+    private static let parallelRenewalLimit = 3
+
     private let root: URL
     private let store: LibraryStore
     private let account: AppleAccount
@@ -192,6 +245,8 @@ final class NativeBackend {
     private let intermediate: URL
     private let caBundle: URL
     private var deviceSnapshot: NativeDeviceTransport.Scan?
+    private var vaultInUse = false
+    private var vaultWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(root: URL, resources: URL, vault: EngineVault, bonjour: [[String: Any]]) {
         self.root = root
@@ -205,7 +260,11 @@ final class NativeBackend {
         provisioning = AppleProvisioning(account: account)
     }
 
-    func run(_ fields: [String: Any], renewalProgress: ((RenewalProgress) -> Void)? = nil) async throws -> [String: Any] {
+    func run(_ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)? = nil) async throws -> Data {
+        try await JSONSerialization.data(withJSONObject: response(fields, renewalProgress: renewalProgress))
+    }
+
+    private func response(_ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)?) async throws -> [String: Any] {
         let action = fields["action"] as? String ?? "status"
         if action == "devices" {
             let report = await scanDevices()
@@ -239,7 +298,7 @@ final class NativeBackend {
             try await account.refreshSavedAccounts(onlyMissing: fields["only_missing"] as? Bool == true)
         case "import_xcode_identity":
             guard let path = fields["p12"] as? String, let password = fields["password"] as? String else {
-                throw EngineFailure("[E_XCODE_P12] Chọn file .p12 và nhập mật khẩu.")
+                throw EngineFailure("Chọn file .p12 và nhập mật khẩu.")
             }
             try await SigningIdentity.importFile(URL(fileURLWithPath: path), password: password, account: account)
         case "track_installed":
@@ -283,7 +342,7 @@ final class NativeBackend {
     private func selectedDevice(_ udid: String) async throws -> NativeDeviceTransport.Device {
         let key = RenewalPolicy.deviceKey(udid)
         guard let device = await scanDevices().devices.first(where: { RenewalPolicy.deviceKey($0.udid) == key }) else {
-            throw EngineFailure("[E_DEVICE_OFFLINE] iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại.")
+            throw EngineFailure("iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại.")
         }
         return device
     }
@@ -304,7 +363,7 @@ final class NativeBackend {
         let bundle = try Self.bundle(info.bundle_id)
         let device = try await selectedDevice(udid)
         guard try transport.isInstalled(bundle, on: device) else {
-            throw EngineFailure("[E_TRACK_NOT_INSTALLED] Không tìm thấy app có Bundle ID này trên iPhone đã chọn.")
+            throw EngineFailure("Không tìm thấy app có Bundle ID này trên iPhone đã chọn.")
         }
         try recordSigned(device: device, bundle: bundle, name: info.display_name, expiry: nil,
                          teamID: nil, icon: info.icon, adopted: true, in: &state)
@@ -312,6 +371,7 @@ final class NativeBackend {
 
     private func install(_ fields: [String: Any], signed: Bool, in state: inout [String: Any]) async throws {
         var phase = "READ_IPA"
+        let reporter = RenewalReporter()
         do {
             let (source, udid) = try Self.selection(fields)
             if signed {
@@ -333,120 +393,228 @@ final class NativeBackend {
             let cached = try IPAStage.cache(source, in: root.appendingPathComponent("IPAs", isDirectory: true))
             phase = "DEVICE"
             let device = try await selectedDevice(udid)
-            let entry = try await provisionAndInstall(cached, on: device, oldRecord: nil) {
-                if let code = $0.installationErrorCode { phase = code }
-            }
+            let entry = try await provisionAndInstall(cached, on: device, oldRecord: nil, reporter: reporter)
             phase = "SAVE_RECORD"
             try upsert(entry, adopted: false, in: &state)
         } catch {
-            let safe = Self.safe(error)
-            if safe.hasPrefix("[E_ADD_") { throw error }
+            if error is IPAInputFailure { throw error }
+            if phase == "DEVICE", let code = reporter.installationErrorCode { phase = code }
             let labels = ["READ_IPA": "đọc IPA", "CACHE_IPA": "sao chép IPA vào thư viện",
                           "DEVICE": "kiểm tra kết nối iPhone", "PROVISION": "xin chứng chỉ/profile từ Apple",
                           "SIGN": "ký IPA", "INSTALL": "cài IPA lên iPhone",
                           "SAVE_RECORD": "lưu thông tin app đã cài"]
-            throw EngineFailure("[E_ADD_\(phase)] Lỗi khi \(labels[phase] ?? phase). " + safe)
+            throw EngineFailure("Lỗi khi \(labels[phase] ?? phase). " + Self.safe(error))
         }
     }
 
+    private struct RenewalJob: Sendable {
+        let index: Int
+        let entry: Data
+        let device: NativeDeviceTransport.Device
+        let reporter: RenewalReporter
+    }
+
+    private enum RenewalOutcome: Sendable {
+        case installed(Data)
+        case failed(String)
+    }
+
     private func renew(_ state: inout [String: Any], force: Bool, selected: String?,
-                       progress: ((RenewalProgress) -> Void)?) async throws {
+                       progress: (@Sendable (RenewalProgress) -> Void)?) async throws {
         var apps = state["apps"] as? [[String: Any]] ?? []
         let renewable = apps.indices.filter { apps[$0]["signed_only"] as? Bool != true }
         guard !renewable.isEmpty, force || state["automatic"] as? Bool == true else { return }
         guard try account.activeEmail() != nil else {
-            if force { throw EngineFailure("[E_AUTH_REQUIRED] Đăng nhập Apple để tiếp tục gia hạn.") }
+            if force { throw EngineFailure("Đăng nhập Apple để tiếp tục gia hạn.") }
             return
         }
-        if let selected, renewable.contains(where: { apps[$0]["id"] as? String == selected }) {
-            progress?(RenewalProgress(appID: selected, stage: .checkingDevice, percent: RenewalProgress.Stage.checkingDevice.percent))
+        let selectedID = selected.flatMap { $0.isEmpty ? nil : $0 }
+        if let selectedID, renewable.contains(where: { apps[$0]["id"] as? String == selectedID }) {
+            progress?(RenewalProgress(appID: selectedID, stage: .checkingDevice, percent: RenewalProgress.Stage.checkingDevice.percent))
         }
-        let connected = await scanDevices().devices.filter(\.ready).map(\.udid)
-        if force, let selected, !selected.isEmpty {
-            guard let index = renewable.first(where: { apps[$0]["id"] as? String == selected }),
+        let devices = await scanDevices().devices.filter(\.ready)
+        let readyDevices = Dictionary(devices.map { (RenewalPolicy.deviceKey($0.udid), $0) },
+                                      uniquingKeysWith: { first, _ in first })
+        let connected = Array(readyDevices.keys)
+        if force, let selectedID {
+            guard let index = renewable.first(where: { apps[$0]["id"] as? String == selectedID }),
                   let udid = apps[index]["udid"] as? String else {
-                throw EngineFailure("[E_REFRESH_APP] Không tìm thấy app có thể gia hạn trong thư viện.")
+                throw EngineFailure("Không tìm thấy app có thể gia hạn trong thư viện.")
             }
-            guard connected.contains(where: { RenewalPolicy.deviceKey($0) == RenewalPolicy.deviceKey(udid) }) else {
-                throw EngineFailure("[E_DEVICE] iPhone đã chọn chưa kết nối hoặc chưa sẵn sàng.")
+            guard readyDevices[RenewalPolicy.deviceKey(udid)] != nil else {
+                throw EngineFailure("iPhone đã chọn chưa kết nối hoặc chưa sẵn sàng.")
             }
         }
-        for index in renewable {
-            var entry = apps[index]
-            let id = entry["id"] as? String
-            if let selected, !selected.isEmpty, id != selected { continue }
-            var previous: RenewalProgress?
-            func report(_ stage: RenewalProgress.Stage, percent: Int? = nil) {
-                guard let id, let progress else { return }
-                let update = RenewalProgress(
-                    appID: id, stage: stage, percent: max(previous?.percent ?? 0, percent ?? stage.percent))
-                guard update != previous else { return }
-                previous = update
-                progress(update)
-            }
 
-            let installProgress: ((NativeDeviceTransport.InstallProgress) -> Void)? = progress.map { _ in
-                { update in
-                    switch update {
-                    case .openingInstallServices:
-                        report(.openingInstallServices)
-                    case .transferring(let sent, let total):
-                        let transferred = Int(100 * RenewalProgress.transferFraction(sent: sent, total: total))
-                        report(.transferring(transferred), percent: RenewalProgress.transferPercent(sent: sent, total: total))
-                    case .deviceInstall(let step, let percent):
-                        report(.confirmingInstall(step, percent), percent: percent.map(RenewalProgress.deviceInstallPercent))
-                    case .cleaningStagedIPA:
-                        report(.cleaningStagedIPA)
-                    case .coreDevice(let step):
-                        report(.coreDevice(step))
-                    }
-                }
-            }
-            let finished: RenewalProgress.Stage
-            do {
-                let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: JSONSerialization.data(withJSONObject: entry))
-                guard try RenewalPolicy.isEligible(record, connected: connected, force: force) else { continue }
-                let (source, udid) = try Self.selection(["ipa": entry["source_ipa"] as Any, "udid": entry["udid"] as Any])
-                let device = try await selectedDevice(udid)
-                let latest = try await provisionAndInstall(
-                    source, on: device, oldRecord: entry, installProgress: installProgress
-                ) { report($0) }
-                report(.saving)
+        func save(_ outcome: RenewalOutcome, at index: Int, reporter: RenewalReporter) throws {
+            var entry = apps[index]
+            let stage: RenewalProgress.Stage
+            switch outcome {
+            case .installed(let data):
+                let latest = try Self.renewalEntry(from: data)
+                reporter.report(.saving)
                 entry.merge(latest.filter { $0.key != "id" && $0.key != "enabled" && $0.key != "last_success" }) { _, new in new }
                 entry["last_success"] = Self.timestamp()
                 entry["last_error"] = ""
                 entry["retry_after"] = NSNull()
                 entry["failures"] = 0
-                finished = .completed
-            } catch {
+                stage = .completed
+            case .failed(let message):
                 let failures = min(max(entry["failures"] as? Int ?? 0, 0), Int.max - 1) + 1
-                entry["last_error"] = Self.safe(error)
+                entry["last_error"] = message
                 entry["failures"] = failures
                 entry["retry_after"] = RenewalPolicy.retryAfter(failures: failures)
-                finished = .failed
+                stage = .failed
             }
             apps[index] = entry
             state["apps"] = apps
             try store.saveLocked(state)
-            report(finished)
+            reporter.report(stage)
+        }
+
+        let savedSigningAccounts = Set(account.savedAccounts().map { EngineVault.accountSlug($0.email) })
+        var jobs: [RenewalJob] = []
+        for index in renewable {
+            var entry = apps[index]
+            entry.removeValue(forKey: "icon")
+            let id = entry["id"] as? String
+            if let selectedID, id != selectedID { continue }
+            if let signingAccount = entry["signing_account"] as? String,
+               !savedSigningAccounts.contains(signingAccount) {
+                if force, selectedID != nil {
+                    throw EngineFailure("Thêm lại tài khoản Apple đã ký app này để gia hạn.")
+                }
+                continue
+            }
+            let reporter = RenewalReporter(appID: id, publish: progress)
+            do {
+                let data = try JSONSerialization.data(withJSONObject: entry)
+                let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: data)
+                guard try RenewalPolicy.isEligible(record, connected: connected, force: force),
+                      let udid = entry["udid"] as? String,
+                      let device = readyDevices[RenewalPolicy.deviceKey(udid)] else { continue }
+                jobs.append(RenewalJob(index: index, entry: data, device: device, reporter: reporter))
+            } catch {
+                try save(.failed(Self.safe(error)), at: index, reporter: reporter)
+            }
+        }
+        if force && selectedID == nil {
+            let queues = Dictionary(grouping: jobs) { RenewalPolicy.deviceKey($0.device.udid) }
+                .values.sorted { $0[0].index < $1[0].index }
+            for (index, queue) in queues.enumerated() {
+                let waiting = queue.dropFirst(index < Self.parallelRenewalLimit ? 1 : 0)
+                for job in waiting { job.reporter.report(.queued) }
+            }
+            try await runRenewalQueues(queues, operation: { job in
+                job.reporter.report(.starting)
+                return await self.renewApp(job)
+            }) { job, outcome in
+                try save(outcome, at: job.index, reporter: job.reporter)
+            }
+        } else {
+            for job in jobs {
+                let outcome = await renewApp(job)
+                try save(outcome, at: job.index, reporter: job.reporter)
+            }
+        }
+    }
+
+    // Start at most three phones. Reuse a slot only after its active job finishes
+    // and the parent saves the result, so no two jobs install on the same phone.
+    private func runRenewalQueues<Job: Sendable, Outcome: Sendable>(
+        _ queues: [[Job]], operation: @escaping @Sendable (Job) async -> Outcome,
+        save: (Job, Outcome) throws -> Void
+    ) async throws {
+        let error = await withTaskGroup(of: (Int, Job, Outcome).self, returning: (any Error)?.self) { group in
+            var remaining = queues.map { $0.makeIterator() }
+            var pendingDevices = remaining.indices.makeIterator()
+            var firstSaveError: (any Error)?
+
+            func submit(_ deviceIndex: Int) -> Bool {
+                guard let job = remaining[deviceIndex].next() else { return false }
+                group.addTask { (deviceIndex, job, await operation(job)) }
+                return true
+            }
+
+            for _ in 0..<Self.parallelRenewalLimit {
+                guard let deviceIndex = pendingDevices.next() else { break }
+                _ = submit(deviceIndex)
+            }
+            while let (deviceIndex, job, outcome) = await group.next() {
+                do { try save(job, outcome) }
+                catch { if firstSaveError == nil { firstSaveError = error } }
+                if firstSaveError != nil || Task.isCancelled { continue }
+                if !submit(deviceIndex), let next = pendingDevices.next() { _ = submit(next) }
+            }
+            return firstSaveError
+        }
+        if let error { throw error }
+        try Task.checkCancellation()
+    }
+
+    private func renewApp(_ job: RenewalJob) async -> RenewalOutcome {
+        do {
+            try Task.checkCancellation()
+            let entry = try Self.renewalEntry(from: job.entry)
+            let (source, _) = try Self.selection(["ipa": entry["source_ipa"] as Any, "udid": entry["udid"] as Any])
+            let latest = try await provisionAndInstall(source, on: job.device, oldRecord: entry, reporter: job.reporter)
+            return .installed(try JSONSerialization.data(withJSONObject: latest))
+        } catch {
+            return .failed(Self.safe(error))
+        }
+    }
+
+    private static func renewalEntry(from data: Data) throws -> [String: Any] {
+        guard let entry = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw EngineFailure("Không đọc được bản ghi gia hạn.")
+        }
+        return entry
+    }
+
+    private func withVaultAccess<Value>(
+        reporter: RenewalReporter? = nil, _ operation: () async throws -> Value
+    ) async throws -> Value {
+        // Apple provisioning and pairing both access the mutable session vault.
+        if vaultInUse {
+            reporter?.report(.waitingForProvisioning)
+            await withCheckedContinuation { vaultWaiters.append($0) }
+        } else {
+            vaultInUse = true
+        }
+        defer {
+            if vaultWaiters.isEmpty { vaultInUse = false }
+            else { vaultWaiters.removeFirst().resume() }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private static func offloadDeviceWork<Value: Sendable>(
+        _ work: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            deviceWork.async { continuation.resume(with: Result(catching: work)) }
         }
     }
 
     private func provisionAndInstall(_ source: URL, on device: NativeDeviceTransport.Device, oldRecord: [String: Any]?,
-                                     installProgress: ((NativeDeviceTransport.InstallProgress) -> Void)? = nil,
-                                     phase: @escaping (RenewalProgress.Stage) -> Void) async throws -> [String: Any] {
-        let preview = try IPAInspection.preview(source) { phase(.readingIPA($0)) }
-        phase(.checkingCompatibility)
+                                     reporter: RenewalReporter) async throws -> [String: Any] {
+        let preview = try await Self.offloadDeviceWork {
+            try IPAInspection.preview(source) { reporter.report(.readingIPA($0)) }
+        }
+        reporter.report(.checkingCompatibility)
         let original = try Self.bundle(preview.bundle_id)
-        if preview.encrypted == true { throw EngineFailure("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại.") }
+        if preview.encrypted == true { throw EngineFailure("IPA bị mã hóa FairPlay, không thể ký lại.") }
         let platformByDevice = ["iphone": "ios", "ipad": "ios", "ipod": "ios", "appletv": "tvos",
                                 "watch": "watchos", "realitydevice": "visionos"]
         if let platform = preview.platform, let kind = device.deviceClass?.lowercased(),
            let actual = platformByDevice[kind], actual != platform {
-            throw EngineFailure("[E_IPA_PLATFORM] IPA được build cho nền tảng khác với thiết bị đã chọn.")
+            throw EngineFailure("IPA được build cho nền tảng khác với thiết bị đã chọn.")
         }
-        phase(.preparingDevice)
-        try transport.prepare(device)
+        reporter.report(.preparingDevice)
+        let installation = try await withVaultAccess { try transport.installation(for: device) }
+        try await Self.offloadDeviceWork { try installation.prepare() }
         let options = oldRecord?["options"] as? [String: Any] ?? [:]
         let displayName = options["display_name"] as? String
         let version = options["bundle_version"] as? String
@@ -458,41 +626,52 @@ final class NativeBackend {
         defer { try? FileManager.default.removeItem(at: folder) }
         let output = folder.appendingPathComponent("signed.ipa")
         let issuer = try Data(contentsOf: intermediate)
-        var assets = try await provisioning.prepare(bundleID: original, explicitBundleID: oldRecord?["bundle_id"] as? String,
-                                                     expectedTeam: oldRecord?["team_id"] as? String,
-                                                     expectedAccount: oldRecord?["signing_account"] as? String, udid: device.udid,
-                                                     deviceName: device.name, appName: name) { phase(.provisioning($0)) }
+        let bundleID = oldRecord?["bundle_id"] as? String
+        let team = oldRecord?["team_id"] as? String
+        let account = oldRecord?["signing_account"] as? String
+        var assets = try await withVaultAccess(reporter: reporter) {
+            try await provisioning.prepare(bundleID: original, explicitBundleID: bundleID,
+                                           expectedTeam: team, expectedAccount: account, udid: device.udid,
+                                           deviceName: device.name, appName: name) { reporter.report(.provisioning($0)) }
+        }
         let expiryFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         let oldExpiry = oldRecord?["expires_at"] as? String
-        phase(.checkingNewExpiry)
+        reporter.report(.checkingNewExpiry)
         try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
-        let signingProgress: ((IPASigner.Step) -> Void)? = installProgress.map { _ in
-            { step in phase(.signing(step)) }
-        }
         for attempt in 0...2 {
-            phase(.signing(.checkingSignature))
-            try IPASigner.sign(source, to: output, assets: assets, intermediate: issuer,
-                               options: .init(bundleID: assets.bundleID, displayName: displayName, bundleVersion: version,
-                                              removeExtensions: removeExtensions, removeUISupportedDevices: removeUISupportedDevices,
-                                              enableFileSharing: share, zipLevel: device.usesCoreDevice ? 1 : 6),
-                               temporaryDirectory: folder, progress: signingProgress)
-            phase(.installing)
+            let current = assets
+            try await Self.offloadDeviceWork {
+                reporter.report(.signing(.checkingSignature))
+                let signingProgress: ((IPASigner.Step) -> Void)? = reporter.hasProgress
+                    ? { reporter.report(.signing($0)) } : nil
+                try IPASigner.sign(source, to: output, assets: current, intermediate: issuer,
+                                   options: .init(bundleID: current.bundleID, displayName: displayName, bundleVersion: version,
+                                                  removeExtensions: removeExtensions, removeUISupportedDevices: removeUISupportedDevices,
+                                                  enableFileSharing: share, zipLevel: device.usesCoreDevice ? 1 : 6),
+                                   temporaryDirectory: folder, progress: signingProgress)
+            }
+            reporter.report(.installing)
             do {
-                try transport.install(output, on: device, progress: installProgress)
+                try await Self.offloadDeviceWork {
+                    let installProgress: ((NativeDeviceTransport.InstallProgress) -> Void)? = reporter.hasProgress
+                        ? { reporter.reportInstallation($0) } : nil
+                    try installation.install(output, progress: installProgress)
+                }
                 break
             } catch let failure as DeviceInstallFailure where failure.isVerificationFailure && attempt < 2 {
-                let old = assets
-                assets = try await provisioning.refreshProfile(old, udid: device.udid) { phase(.provisioning($0)) }
-                phase(.checkingNewExpiry)
+                assets = try await withVaultAccess(reporter: reporter) {
+                    try await provisioning.refreshProfile(current, udid: device.udid) { reporter.report(.provisioning($0)) }
+                }
+                reporter.report(.checkingNewExpiry)
                 try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
-                if !old.importedIdentity, let profileID = old.profileID,
+                if !current.importedIdentity, let profileID = current.profileID,
                    profileID.caseInsensitiveCompare(assets.profileID ?? "") != .orderedSame {
-                    phase(.retiringPreviousProfile)
-                    transport.retireProfile(profileID, on: device)
+                    reporter.report(.retiringPreviousProfile)
+                    try await Self.offloadDeviceWork { installation.retireProfile(profileID) }
                 }
             }
         }
-        phase(.recordingInstallation)
+        reporter.report(.recordingInstallation)
         let installed = Self.timestamp()
         var record: [String: Any] = [
             "id": Self.id(udid: device.udid, bundleID: assets.bundleID), "enabled": true,
@@ -605,18 +784,18 @@ final class NativeBackend {
         }
         let url = URL(fileURLWithPath: ipa).resolvingSymlinksInPath()
         guard FileManager.default.isReadableFile(atPath: url.path) else {
-            throw EngineFailure("[E_FILE_MISSING] Không đọc được file IPA đã chọn.")
+            throw EngineFailure("Không đọc được file IPA đã chọn.")
         }
         return (url, udid)
     }
 
     private static func bundle(_ value: String?) throws -> String {
-        guard let value, !value.isEmpty else { throw EngineFailure("[E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ.") }
+        guard let value, !value.isEmpty else { throw EngineFailure("IPA thiếu Bundle ID hợp lệ.") }
         return value
     }
 
     private static func safe(_ error: Error) -> String {
         if let known = error as? LocalizedError, let message = known.errorDescription { return message }
-        return "[E_OPERATION] Thao tác chưa hoàn tất. Dùng Chẩn đoán để kiểm tra từng thành phần."
+        return "Thao tác chưa hoàn tất. Dùng Chẩn đoán để kiểm tra từng thành phần."
     }
 }

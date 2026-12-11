@@ -11,14 +11,14 @@ public struct DeviceInstallFailure: LocalizedError {
         let markers = ["could not be verified", "couldn't be verified", "failed to verify", "verification failed", "does not verify", "integrity"]
         isVerificationFailure = code == "ApplicationVerificationFailed" || markers.contains { detail.contains($0) }
         if detail.contains("maximum number of installed apps using a free developer profile") {
-            errorDescription = "[E_INSTALL_LIMIT] iPhone đã đạt giới hạn app cài bằng tài khoản Apple miễn phí."
+            errorDescription = "iPhone đã đạt giới hạn app cài bằng tài khoản Apple miễn phí."
         } else if isVerificationFailure {
-            errorDescription = "[E_INSTALL_VERIFY] iPhone từ chối xác minh chữ ký hoặc provisioning profile của IPA."
+            errorDescription = "iPhone từ chối xác minh chữ ký hoặc provisioning profile của IPA."
         } else if detail.contains("unarchive journal entry data") {
-            errorDescription = "[E_INSTALL_JOURNAL] iPhone chưa đọc được bản ghi của app hiện có. Dữ liệu app được giữ lại."
+            errorDescription = "iPhone chưa đọc được bản ghi của app hiện có. Dữ liệu app được giữ lại."
         } else {
             let reportedCode = code.range(of: #"^[a-zA-Z0-9]{1,80}$"#, options: .regularExpression) == nil ? "" : " (\(code))"
-            errorDescription = "[E_DEVICE_INSTALL] iPhone từ chối cài IPA\(reportedCode)."
+            errorDescription = "iPhone từ chối cài IPA\(reportedCode)."
         }
     }
 }

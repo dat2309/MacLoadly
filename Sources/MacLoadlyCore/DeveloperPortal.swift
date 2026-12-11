@@ -64,6 +64,6 @@ public struct DeveloperPortal {
     }
 
     private struct InvalidResponse: LocalizedError {
-        var errorDescription: String? { "[E_DEVELOPER] Dữ liệu provisioning của Apple không hợp lệ." }
+        var errorDescription: String? { "Dữ liệu provisioning của Apple không hợp lệ." }
     }
 }

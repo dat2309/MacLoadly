@@ -115,11 +115,7 @@ public final class NativeDeviceTransport {
     }
 
     public func prepare(_ device: Device) throws {
-        if let selected = device.core {
-            _ = try core.prepare(identifier: selected.identifier, udid: device.udid)
-        } else {
-            _ = try session(device)
-        }
+        try installation(for: device).prepare()
     }
 
     public func isInstalled(_ bundleID: String, on device: Device) throws -> Bool {
@@ -133,38 +129,71 @@ public final class NativeDeviceTransport {
     }
 
     public func install(_ ipa: URL, on device: Device, progress: ((InstallProgress) -> Void)? = nil) throws {
-        if let selected = device.core {
-            let coreProgress: ((CoreDeviceTransport.InstallStep) -> Void)? = progress.map { report in
-                { step in report(.coreDevice(step)) }
-            }
-            try core.install(ipa: ipa, identifier: selected.identifier, udid: device.udid, progress: coreProgress)
-            return
-        }
-        let session = try session(device)
-        defer { withExtendedLifetime(session) {} }
-        progress?(.openingInstallServices)
-        let proxy = try session.service("com.apple.mobile.installation_proxy")
-        let afc = try AFC(session.service("com.apple.afc"))
-        let remote = AFC.staging + "/" + UUID().uuidString.lowercased() + ".ipa"
-        defer { afc.cleanup(remote) }
-        let transferProgress: ((Int64, Int64) -> Void)? = progress.map { report in
-            { sent, total in report(.transferring(sentBytes: sent, totalBytes: total)) }
-        }
-        try afc.stage(ipa, at: remote, progress: transferProgress)
-        progress?(.deviceInstall(.starting, percent: nil))
-        let deviceProgress: ((DeviceInstallationStep, Int?) -> Void)? = progress.map { report in
-            { step, percent in report(.deviceInstall(step, percent: percent)) }
-        }
-        try InstallationProxy.install(remote, on: proxy, progress: deviceProgress)
-        progress?(.cleaningStagedIPA)
+        try installation(for: device).install(ipa, progress: progress)
     }
 
     public func retireProfile(_ profileID: String, on device: Device) {
-        guard UUID(uuidString: profileID) != nil,
-              let lockdown = try? session(device),
-              let service = try? lockdown.service("com.apple.misagent") else { return }
-        defer { withExtendedLifetime(lockdown) {} }
-        _ = try? service.exchange(["MessageType": "Remove", "ProfileID": profileID, "ProfileType": "Provisioning"])
+        (try? installation(for: device))?.retireProfile(profileID)
+    }
+
+    // Resolve pairing on the backend before handing the installation to a worker.
+    public func installation(for device: Device) throws -> Installation {
+        let pair = device.endpoint != nil ? try pairing(for: device.udid) : nil
+        return Installation(device: device, core: core, pair: pair)
+    }
+
+    public struct Installation: Sendable {
+        fileprivate let device: Device
+        fileprivate let core: CoreDeviceTransport
+        fileprivate let pair: DevicePairing?
+
+        public func prepare() throws {
+            if let selected = device.core {
+                _ = try core.prepare(identifier: selected.identifier, udid: device.udid)
+            } else {
+                _ = try session()
+            }
+        }
+
+        public func install(_ ipa: URL, progress: ((InstallProgress) -> Void)? = nil) throws {
+            if let selected = device.core {
+                let coreProgress: ((CoreDeviceTransport.InstallStep) -> Void)? = progress.map { report in
+                    { step in report(.coreDevice(step)) }
+                }
+                try core.install(ipa: ipa, identifier: selected.identifier, udid: device.udid, progress: coreProgress)
+                return
+            }
+            let session = try session()
+            defer { withExtendedLifetime(session) {} }
+            progress?(.openingInstallServices)
+            let proxy = try session.service("com.apple.mobile.installation_proxy")
+            let afc = try AFC(session.service("com.apple.afc"))
+            let remote = AFC.staging + "/" + UUID().uuidString.lowercased() + ".ipa"
+            defer { afc.cleanup(remote) }
+            let transferProgress: ((Int64, Int64) -> Void)? = progress.map { report in
+                { sent, total in report(.transferring(sentBytes: sent, totalBytes: total)) }
+            }
+            try afc.stage(ipa, at: remote, progress: transferProgress)
+            progress?(.deviceInstall(.starting, percent: nil))
+            let deviceProgress: ((DeviceInstallationStep, Int?) -> Void)? = progress.map { report in
+                { step, percent in report(.deviceInstall(step, percent: percent)) }
+            }
+            try InstallationProxy.install(remote, on: proxy, progress: deviceProgress)
+            progress?(.cleaningStagedIPA)
+        }
+
+        public func retireProfile(_ profileID: String) {
+            guard UUID(uuidString: profileID) != nil,
+                  let lockdown = try? session(),
+                  let service = try? lockdown.service("com.apple.misagent") else { return }
+            defer { withExtendedLifetime(lockdown) {} }
+            _ = try? service.exchange(["MessageType": "Remove", "ProfileID": profileID, "ProfileType": "Provisioning"])
+        }
+
+        private func session() throws -> LockdownSession {
+            guard let endpoint = device.endpoint else { throw DeviceConnectionError.offline }
+            return try LockdownSession(endpoint: endpoint, udid: device.udid, pair: pair)
+        }
     }
 
     private func session(_ device: Device) throws -> LockdownSession {

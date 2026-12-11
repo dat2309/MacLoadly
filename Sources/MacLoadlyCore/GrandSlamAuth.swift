@@ -169,10 +169,9 @@ public struct GrandSlamAuth {
 
         var errorDescription: String? {
             switch self {
-            case .invalid: return "[E_APPLE_AUTH] Dữ liệu phiên Apple không hợp lệ."
+            case .invalid: return "Dữ liệu phiên Apple không hợp lệ."
             case .http(let status):
-                let prefix = status >= 500 ? "[E_APPLE_HTTP_\(status)]" : "[E_HTTP_\(status)]"
-                return "\(prefix) Dịch vụ đăng nhập Apple trả HTTP \(status)."
+                return "Dịch vụ đăng nhập Apple trả HTTP \(status)."
             case .apple(let code): return "Apple từ chối thao tác (mã \(code))."
             }
         }

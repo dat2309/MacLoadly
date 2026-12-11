@@ -64,7 +64,7 @@ public struct AppleAccount {
     public func select(email: String) throws {
         let path = Self.accountPath(email)
         guard let stored = try vault.json(path), let email = stored["email"] as? String else {
-            throw EngineFailure("[E_AUTH_REQUIRED] Tài khoản này chưa đăng nhập trong MacLoadly.")
+            throw EngineFailure("Tài khoản này chưa đăng nhập trong MacLoadly.")
         }
         try vault.writeJSON(["email": email], to: Self.activePath)
     }
@@ -143,7 +143,7 @@ public struct AppleAccount {
 
     public func certificates(selection: [String: String]? = nil, forceReload: Bool = false) async throws -> [String: Any] {
         guard let email = try activeEmail() else {
-            throw EngineFailure("[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển.")
+            throw EngineFailure("Không tìm thấy tài khoản hoặc team phát triển.")
         }
         let cachePath = Self.certificateListPath(email)
         let savedTeam = try vault.json(Self.accountPath(email))?["team_id"] as? String
@@ -157,7 +157,7 @@ public struct AppleAccount {
         // A failed revoke response can leave the result unknown until the next live listing.
         if selection != nil { vault.remove(cachePath) }
         guard let team = try await firstTeam(email: email) else {
-            throw EngineFailure("[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển.")
+            throw EngineFailure("Không tìm thấy tài khoản hoặc team phát triển.")
         }
         let records = try await listCertificates(team: team, email: email)
         let checked = selection.map {
@@ -231,7 +231,7 @@ public struct AppleAccount {
     private func developerCredentials(email: String) throws -> (adsid: String, token: String) {
         guard let account = try vault.json(Self.accountPath(email)), let adsid = Self.identifier(account["adsid"]), !adsid.isEmpty,
               let token = account["auth_token"] as? String, !token.isEmpty else {
-            throw EngineFailure("[E_AUTH_REQUIRED] Phiên Apple thiếu thông tin xác thực. Đăng nhập lại trong MacLoadly.")
+            throw EngineFailure("Phiên Apple thiếu thông tin xác thực. Đăng nhập lại trong MacLoadly.")
         }
         return (adsid, token)
     }
@@ -242,7 +242,7 @@ public struct AppleAccount {
         let result = try await developer(.init(endpoint: action, teamID: team, adsid: credentials.adsid, token: credentials.token,
                                                headers: headers().fields, parameters: parameters.map(Self.plist)))
         if result.status >= 400 {
-            throw EngineFailure("[E_HTTP_\(result.status)] Dịch vụ trả lỗi HTTP \(result.status).")
+            throw EngineFailure("Dịch vụ trả lỗi HTTP \(result.status).")
         }
         if let code = result.resultCode {
             throw DeveloperRejection(code: Int(code), reason: result.resultMessage ?? "")
@@ -259,7 +259,7 @@ public struct AppleAccount {
         if let challenge = reply.challenge {
             if verified {
                 vault.remove(Self.pendingPath)
-                throw EngineFailure("[E_2FA_NOT_COMPLETE] Apple đã nhận mã nhưng vẫn yêu cầu xác thực.")
+                throw EngineFailure("Apple đã nhận mã nhưng vẫn yêu cầu xác thực.")
             }
             let supported = ["trustedDeviceSecondaryAuth", "secondaryAuth"].contains(challenge)
             let pending = SecondFactor.Pending(email: email, adsid: Self.identifier(session["adsid"]) ?? "",
@@ -315,7 +315,7 @@ public struct AppleAccount {
             payload["server"] = "https://" + AppleNetwork.anisetteHost
             try vault.writeJSON(payload, to: Self.anisettePath)
         }
-        guard let signed = result.fetched else { throw EngineFailure(result.error ?? "[E_ANISETTE] Không tạo được dữ liệu anisette.") }
+        guard let signed = result.fetched else { throw EngineFailure(result.error ?? "Không tạo được dữ liệu anisette.") }
         var fields = signed.headers
         let zone = TimeZone.current
         let name = zone.abbreviation() ?? ""
@@ -387,7 +387,7 @@ public struct AppleAccount {
         return reply
     }
 
-    private static let invalidSession = EngineFailure("[E_APPLE_AUTH] Dữ liệu phiên Apple không hợp lệ.")
+    private static let invalidSession = EngineFailure("Dữ liệu phiên Apple không hợp lệ.")
 
     static func plist(_ value: Any) throws -> Data {
         try PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
@@ -406,6 +406,6 @@ struct DeveloperRejection: LocalizedError {
     let reason: String
     var errorDescription: String? {
         let suffix = code.map { " (mã \($0))" } ?? ""
-        return "[E_DEVELOPER] Apple từ chối yêu cầu developer\(suffix). Kiểm tra quyền của tài khoản và giới hạn thiết bị, App ID hoặc chứng chỉ."
+        return "Apple từ chối yêu cầu developer\(suffix). Kiểm tra quyền của tài khoản và giới hạn thiết bị, App ID hoặc chứng chỉ."
     }
 }

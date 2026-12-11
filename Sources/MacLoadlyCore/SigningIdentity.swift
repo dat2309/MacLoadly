@@ -16,31 +16,31 @@ public struct SigningIdentity: Codable {
     static func path(_ account: String) -> String { "signing/\(account)/xcode-certificate.json" }
 
     public static func decodePKCS12(_ data: Data, password: String) throws -> Material {
-        guard data.count <= 1_048_576 else { throw EngineFailure("[E_XCODE_P12] File .p12 vượt quá giới hạn 1 MB.") }
+        guard data.count <= 1_048_576 else { throw EngineFailure("File .p12 vượt quá giới hạn 1 MB.") }
         guard !password.utf8.contains(0) else { throw invalidPKCS12 }
         let crypto = try PKCS12Decoder()
         let material = try crypto.decode(data, password: password)
         guard let certificate = SecCertificateCreateWithData(nil, material.cert_der as CFData),
               let start = CertificateReview.beginning(certificate), let end = CertificateReview.expiration(certificate),
               start <= Date(), end > Date() else {
-            throw EngineFailure("[E_XCODE_P12] File cần chứng chỉ còn hạn và khóa riêng tương ứng.")
+            throw EngineFailure("File cần chứng chỉ còn hạn và khóa riêng tương ứng.")
         }
         return material
     }
 
-    public struct Material: Codable {
+    public struct Material: Codable, Sendable {
         let key_pem: Data
         let cert_der: Data
     }
 
-    static let invalidPKCS12 = EngineFailure("[E_XCODE_P12] Không mở được .p12. Kiểm tra mật khẩu và file xuất từ Xcode.")
+    static let invalidPKCS12 = EngineFailure("Không mở được .p12. Kiểm tra mật khẩu và file xuất từ Xcode.")
 
     public static func importFile(_ url: URL, password: String, account: AppleAccount) async throws {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let material = try decodePKCS12(file.read(upToCount: 1_048_577) ?? Data(), password: password)
         guard let email = try account.activeEmail() else {
-            throw EngineFailure("[E_XCODE_ACCOUNT] Đăng nhập Apple trước khi nhập chứng chỉ.")
+            throw EngineFailure("Đăng nhập Apple trước khi nhập chứng chỉ.")
         }
         guard let team = try await account.firstTeam(email: email) else { throw wrongTeam }
         let records = try await account.listCertificates(team: team, email: email)
@@ -55,23 +55,23 @@ public struct SigningIdentity: Codable {
     public func validate(team expectedTeam: String, certificates: Data, now: Date = Date()) throws {
         guard team == expectedTeam, let certificate = SecCertificateCreateWithData(nil, cert_der as CFData),
               let expiry = CertificateReview.expiration(certificate), expiry > now else {
-            throw EngineFailure("[E_XCODE_IDENTITY] Chứng chỉ Xcode đã hết hạn hoặc thuộc team khác. Nhập lại danh tính ký phù hợp.")
+            throw EngineFailure("Chứng chỉ Xcode đã hết hạn hoặc thuộc team khác. Nhập lại danh tính ký phù hợp.")
         }
         guard let records = try PropertyListSerialization.propertyList(from: certificates, format: nil) as? [[String: Any]],
               records.contains(where: { $0["serialNumber"] as? String == serial
                   && CertificateReview.certificateData($0) == cert_der }) else {
-            throw EngineFailure("[E_XCODE_IDENTITY] Chứng chỉ Xcode không còn được Apple liệt kê. Nhập lại danh tính ký hợp lệ.")
+            throw EngineFailure("Chứng chỉ Xcode không còn được Apple liệt kê. Nhập lại danh tính ký hợp lệ.")
         }
     }
 
     public func validate(profile: URL) throws {
         let payload = try IPAInspection.verifiedProfile(Data(contentsOf: profile))
         guard (payload["DeveloperCertificates"] as? [Data])?.contains(cert_der) == true else {
-            throw EngineFailure("[E_XCODE_PROFILE] Profile Apple trả về không chứa chứng chỉ Xcode đã nhập.")
+            throw EngineFailure("Profile Apple trả về không chứa chứng chỉ Xcode đã nhập.")
         }
     }
 
-    private static let wrongTeam = EngineFailure("[E_XCODE_TEAM] Apple không liệt kê chứng chỉ này trong team mà MacLoadly đang dùng.")
+    private static let wrongTeam = EngineFailure("Apple không liệt kê chứng chỉ này trong team mà MacLoadly đang dùng.")
 }
 
 private struct PKCS12Decoder {
@@ -88,7 +88,7 @@ private struct PKCS12Decoder {
     init() throws {
         let names = ["46", "44", "35"]
         guard let loaded = names.lazy.compactMap({ dlopen("/usr/lib/libcrypto.\($0).dylib", RTLD_NOW | RTLD_LOCAL) }).first else {
-            throw EngineFailure("[E_XCODE_P12] macOS thiếu thư viện đọc PKCS#12.")
+            throw EngineFailure("macOS thiếu thư viện đọc PKCS#12.")
         }
         handle = loaded
     }

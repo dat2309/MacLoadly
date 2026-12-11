@@ -2,7 +2,14 @@ import CryptoKit
 import Darwin
 import Foundation
 
+public protocol IPAInputFailure: LocalizedError {}
+
 public enum IPAStage {
+    private struct Failure: IPAInputFailure {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     public static func snapshot(from source: URL, to destination: URL) throws {
         if clonefile(source.path, destination.path, 0) == 0 { return }
         try FileManager.default.copyItem(at: source, to: destination)
@@ -41,10 +48,10 @@ public enum IPAStage {
                 try? manager.removeItem(at: temporary)
                 throw error
             }
-        } catch let failure as EngineFailure {
+        } catch let failure as Failure {
             throw failure
         } catch {
-            throw EngineFailure("[E_ADD_CACHE_IPA] Không sao chép được IPA vào thư viện.")
+            throw Failure(message: "Không sao chép được IPA vào thư viện.")
         }
     }
 
@@ -53,13 +60,13 @@ public enum IPAStage {
         do {
             preview = try IPAInspection.preview(source)
         } catch {
-            throw EngineFailure("[E_ADD_READ_IPA] \(error.localizedDescription)")
+            throw Failure(message: error.localizedDescription)
         }
         if preview.encrypted == true {
-            throw EngineFailure("[E_ADD_READ_IPA] [E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại.")
+            throw Failure(message: "IPA bị mã hóa FairPlay, không thể ký lại.")
         }
         guard let bundle = preview.bundle_id, !bundle.isEmpty else {
-            throw EngineFailure("[E_ADD_READ_IPA] [E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ.")
+            throw Failure(message: "IPA thiếu Bundle ID hợp lệ.")
         }
     }
 }

@@ -105,13 +105,13 @@ public enum CertificateReview {
         var errorDescription: String? {
             switch self {
             case .team:
-                return "[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển."
+                return "Không tìm thấy tài khoản hoặc team phát triển."
             case .teamChanged:
-                return "[E_CERT_CHANGED] Tài khoản hoặc team đã thay đổi. Hãy tải lại danh sách."
+                return "Tài khoản hoặc team đã thay đổi. Hãy tải lại danh sách."
             case .certificateChanged:
-                return "[E_CERT_CHANGED] Chứng chỉ đã thay đổi hoặc không còn trong danh sách. Hãy tải lại."
+                return "Chứng chỉ đã thay đổi hoặc không còn trong danh sách. Hãy tải lại."
             case .invalid:
-                return "[E_CERT_LIST] Danh sách chứng chỉ từ Apple không hợp lệ."
+                return "Danh sách chứng chỉ từ Apple không hợp lệ."
             }
         }
     }

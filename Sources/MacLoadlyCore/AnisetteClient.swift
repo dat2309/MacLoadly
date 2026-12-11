@@ -79,7 +79,7 @@ public struct AnisetteClient {
         } catch let error as ProtocolError {
             return Result(fetched: nil, provisioned: provisioned, error: error.localizedDescription)
         } catch let error as AppleNetwork.Failure {
-            return Result(fetched: nil, provisioned: provisioned, error: "[E_ANISETTE] " + error.message)
+            return Result(fetched: nil, provisioned: provisioned, error: error.message)
         } catch {
             return Result(fetched: nil, provisioned: provisioned, error: ProtocolError.unavailable.localizedDescription)
         }
@@ -203,10 +203,10 @@ public struct AnisetteClient {
 
         var errorDescription: String? {
             switch self {
-            case .invalidState: return "[E_ANISETTE] Dữ liệu anisette không hợp lệ."
-            case .randomness: return "[E_ANISETTE] Không tạo được định danh máy cho anisette."
-            case .provisioning: return "[E_ANISETTE] Không hoàn tất provisioning với Apple và anisette."
-            case .unavailable, .needsProvisioning: return "[E_ANISETTE] Dịch vụ anisette chưa trả dữ liệu hợp lệ."
+            case .invalidState: return "Dữ liệu anisette không hợp lệ."
+            case .randomness: return "Không tạo được định danh máy cho anisette."
+            case .provisioning: return "Không hoàn tất provisioning với Apple và anisette."
+            case .unavailable, .needsProvisioning: return "Dịch vụ anisette chưa trả dữ liệu hợp lệ."
             }
         }
     }

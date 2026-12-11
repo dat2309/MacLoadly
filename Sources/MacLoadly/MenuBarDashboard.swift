@@ -1,3 +1,4 @@
+import MacLoadlyCore
 import SwiftUI
 
 struct MenuBarDashboard: View {
@@ -8,31 +9,34 @@ struct MenuBarDashboard: View {
     let quit: () -> Void
 
     private let mint = MacLoadlyTheme.accent
-    private let blue = Color(red: 0.64, green: 0.75, blue: 1)
     private let muted = Color(red: 0.70, green: 0.77, blue: 0.84)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // header
-            HStack(spacing: 10) {
-                metric(
-                    "Thiết bị", icon: "iphone", tint: mint, value: deviceCount, detail: deviceDetail
-                )
-                metric(
-                    "App theo dõi", icon: "square.stack", tint: blue, value: appCount,
-                    detail: appDetail)
+            if let account = model.library?.account, account.signed_in {
+                metric("Thiết bị đang kết nối - \(connectedDevices.count.formatted())", icon: "iphone") {
+                    Divider().overlay(.white.opacity(0.06))
+                    deviceDetails
+                }
+                accountMetric(account)
+                appMetric
+                VStack(alignment: .leading, spacing: 12) {
+                    activity
+                    Button {
+                        Task { await model.perform("tick") }
+                    } label: {
+                        Label("Kiểm tra", systemImage: "arrow.clockwise")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .macLoadlyPrimaryButtonStyle()
+                    .controlSize(.large)
+                    .disabled(model.busy)
+                }
+            } else if model.isLoadingInitialAccount {
+                AppleAccountLoadingIndicator()
+            } else if model.library == nil {
+                activity
             }
-            accountAndRenewal
-            activity
-            Button {
-                Task { await model.perform("tick") }
-            } label: {
-                Label("Kiểm tra và gia hạn", systemImage: "arrow.clockwise")
-                    .frame(maxWidth: .infinity)
-            }
-            .macLoadlyPrimaryButtonStyle()
-            .controlSize(.large)
-            .disabled(model.busy)
             footer
         }
         .buttonStyle(MacLoadlyButtonStyle(.automatic))
@@ -57,108 +61,133 @@ struct MenuBarDashboard: View {
     //     }
     // }
 
-    private func metric(_ title: String, icon: String, tint: Color, value: String, detail: String)
-        -> some View
-    {
+    private func metric<Detail: View>(
+        _ title: String, icon: String, @ViewBuilder detail: () -> Detail
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: icon)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(value)
-                .font(.system(size: 28, weight: .semibold, design: .rounded).monospacedDigit())
-            Text(detail)
+                .foregroundStyle(mint)
+            detail()
                 .font(.caption)
                 .foregroundStyle(muted)
-                .lineLimit(1)
-                .help(detail)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-        .accessibilityElement(children: .combine)
     }
 
-    private var readyDevices: [Phone] {
-        model.library?.devices.filter { $0.ready != false } ?? []
+    private var connectedDevices: [Phone] {
+        model.library?.devices ?? []
     }
 
-    private var deviceCount: String {
-        model.library == nil ? "—" : readyDevices.count.formatted()
+    @ViewBuilder private var deviceDetails: some View {
+        let devices = connectedDevices
+        if devices.isEmpty {
+            Text("Chưa kết nối")
+        } else {
+            metricRows(devices, id: \.id) { device in
+                HStack(spacing: 0) {
+                    Text(verbatim: device.name).lineLimit(1)
+                    Text(verbatim: " - \(device.udid)")
+                        .monospaced()
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(device.ready == false ? MacLoadlyTheme.warning : muted)
+                .help("\(device.name) - \(device.udid)")
+            }
+        }
     }
 
-    private var deviceDetail: String {
-        guard let library = model.library else { return "Đang tải" }
-        if readyDevices.count == 1, let device = readyDevices.first { return device.name }
-        if !readyDevices.isEmpty { return "Đã kết nối" }
-        return library.devices.isEmpty ? "Chưa kết nối" : "Chưa sẵn sàng"
-    }
+    private func accountMetric(_ activeAccount: Account) -> some View {
+        let savedEmails = model.library?.accounts?.map(\.email) ?? []
+        let emails = savedEmails.isEmpty ? [activeAccount.email] : savedEmails
 
-    private var appCount: String {
-        model.library?.apps.count.formatted() ?? "—"
-    }
-
-    private var appDetail: String {
-        guard let library = model.library else { return "Đang tải" }
-        guard !library.apps.isEmpty else { return "Chưa có app" }
-        let renewals = library.apps.filter { $0.enabled && $0.signed_only != true }.count
-        return "\(renewals.formatted()) bật gia hạn"
-    }
-
-    private var accountAndRenewal: some View {
-        VStack(spacing: 9) {
-            HStack {
-                Label("Tài khoản Apple", systemImage: "person.crop.circle")
-                    .layoutPriority(1)
-                Spacer()
-                if let account = model.library?.account, account.signed_in {
-                    if model.isRefreshingAccount(account.email) {
-                        AppleAccountLoadingIndicator(showsLabel: false)
-                    }
-                    Text(verbatim: account.email)
+        return metric("Tài khoản Apple - \(emails.count.formatted())", icon: "person.crop.circle") {
+            Divider().overlay(.white.opacity(0.06))
+            metricRows(emails, id: \.self) { email in
+                HStack(spacing: 8) {
+                    Text(verbatim: email)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .foregroundStyle(MacLoadlyTheme.success)
-                        .help(account.email)
-                } else if model.library != nil {
-                    Text("Chưa đăng nhập").foregroundStyle(MacLoadlyTheme.warning)
-                } else if model.isLoadingInitialAccount {
-                    AppleAccountLoadingIndicator()
-                } else {
-                    Text("Chưa tải được tài khoản").foregroundStyle(MacLoadlyTheme.warning)
+                        .help(email)
+                    if model.isRefreshingAccount(email) {
+                        AppleAccountLoadingIndicator(showsLabel: false)
+                    }
+                    Spacer(minLength: 0)
+                    if email.caseInsensitiveCompare(activeAccount.email) == .orderedSame {
+                        Text("Đang dùng")
+                            .foregroundStyle(MacLoadlyTheme.success)
+                            .fixedSize()
+                    }
                 }
             }
-            Divider().overlay(.white.opacity(0.06))
-            HStack {
-                Label("Tự gia hạn", systemImage: "arrow.triangle.2.circlepath")
-                Spacer()
-                if model.library != nil {
-                    Toggle(
-                        "Tự gia hạn",
-                        isOn: Binding(
-                            get: { model.library?.automatic ?? false },
-                            set: { enabled in
-                                Task { await model.changeLibrary(.setAutomatic(enabled)) }
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(MacLoadlyTheme.switchSize)
-                    .tint(MacLoadlyTheme.primary)
-                    .disabled(model.busy)
-                } else {
-                    Text("—").foregroundStyle(muted)
-                }
-            }
-            .frame(minHeight: 22)
         }
-        .font(.subheadline)
-        .padding(12)
-        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func metricRows<Item, ID: Hashable, Row: View>(
+        _ items: [Item], id: KeyPath<Item, ID>, rowHeight: CGFloat = 20,
+        @ViewBuilder row: @escaping (Item) -> Row
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(items, id: id) { item in
+                    row(item)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: rowHeight)
+                        .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .frame(height: CGFloat(min(items.count, 4)) * rowHeight)
+    }
+
+    private var appMetric: some View {
+        let apps = model.library?.apps ?? []
+        return metric("App theo dõi - \(apps.count.formatted())", icon: "square.stack") {
+            Divider().overlay(.white.opacity(0.06))
+            if apps.isEmpty {
+                Text("Chưa có app")
+            } else {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    metricRows(apps, id: \.id, rowHeight: 24) { app in
+                        appRow(app, now: context.date)
+                    }
+                }
+            }
+        }
+    }
+
+    private func appRow(_ app: ManagedApp, now: Date) -> some View {
+        let deviceName = app.installationDevice(in: connectedDevices).name
+        let expiry = (try? RenewalPolicy.date(app.expires_at)).map { ManagedAppExpiry($0, now: now) }
+        let remaining = expiry?.remainingLabel ?? "Chưa rõ hạn"
+        let appName = app.name ?? app.bundle_id
+
+        return HStack(spacing: 6) {
+            IPAIcon(source: .managed(app.icon), size: 16, cornerRadius: 4, placeholderSize: 13)
+                .equatable()
+            Text(verbatim: "- \(deviceName)")
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            if let expiry {
+                ManagedAppExpiryBadge(expiry: expiry)
+            } else {
+                Text(remaining).fixedSize()
+            }
+        }
+        .help("\(appName) - \(deviceName)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(appName), \(deviceName), \(remaining)")
     }
 
     private var activity: some View {
-        let progress = model.renewalProgress.map { "\($0.stage.label) · \($0.percent)%" }
+        let active = model.renewalProgress.values.filter {
+            $0.stage != .queued && $0.stage != .completed && $0.stage != .failed
+        }
+        let progress = active.count > 1
+            ? "Đang gia hạn \(active.count) app…"
+            : active.first.map { "\($0.stage.label) · \($0.percent)%" }
         let status = model.busy ? (progress ?? "Đang xử lý…") : (model.error ?? model.message)
         return HStack(alignment: .top, spacing: 8) {
             if model.busy {
@@ -168,8 +197,16 @@ struct MenuBarDashboard: View {
                     .accessibilityHidden(true)
             }
             Text(status)
-                .lineLimit(3, reservesSpace: true)
+                .lineLimit(3)
                 .help(status)
+            if !model.busy, model.error == nil, model.library?.account.signed_in == true,
+               let nextCheck = model.nextCheckDate {
+                Spacer(minLength: 0)
+                Text("Lần kiểm tra tiếp theo \(nextCheck.formatted(date: .omitted, time: .shortened))")
+                    .monospacedDigit()
+                    .fixedSize()
+                    .help("Lần kiểm tra định kỳ tiếp theo \(nextCheck.formatted(date: .abbreviated, time: .shortened))")
+            }
         }
         .font(.caption)
         .foregroundStyle(model.error != nil && !model.busy ? MacLoadlyTheme.danger : muted)
@@ -178,7 +215,11 @@ struct MenuBarDashboard: View {
     private var footer: some View {
         HStack {
             Button(action: openMainWindow) {
-                Label("Mở bảng điều khiển", systemImage: "macwindow")
+                if model.requiresSignIn {
+                    Label("Đăng nhập Apple", systemImage: "person.crop.circle")
+                } else {
+                    Label("Mở bảng điều khiển", systemImage: "macwindow")
+                }
             }
             Spacer()
             Button(action: quit) {

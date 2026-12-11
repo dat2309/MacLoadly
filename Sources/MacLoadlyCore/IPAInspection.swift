@@ -384,29 +384,27 @@ private enum ProfileError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalid: return "[E_EMBEDDED_PROFILE] Không xác minh được provisioning profile trong IPA."
-        case .expired: return "[E_EMBEDDED_EXPIRED] Provisioning profile có sẵn đã hết hạn hoặc thiếu ngày hết hạn."
-        case .device: return "[E_EMBEDDED_DEVICE] Provisioning profile không liệt kê iPhone đã chọn."
-        case .encrypted: return "[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay."
-        case .bundleIdentifier: return "[E_IPA_BUNDLE_ID] IPA thiếu Bundle ID hợp lệ."
+        case .invalid: return "Không xác minh được provisioning profile trong IPA."
+        case .expired: return "Provisioning profile có sẵn đã hết hạn hoặc thiếu ngày hết hạn."
+        case .device: return "Provisioning profile không liệt kê iPhone đã chọn."
+        case .encrypted: return "IPA bị mã hóa FairPlay."
+        case .bundleIdentifier: return "IPA thiếu Bundle ID hợp lệ."
         }
     }
 }
 
-private enum InspectionError: LocalizedError {
+private enum InspectionError: IPAInputFailure {
     case invalidArchive, missingApp, ambiguousApp, invalidPlist, entryTooLarge, unsafePath
 
     var errorDescription: String? {
-        let detail: String
         switch self {
-        case .invalidArchive: detail = "File IPA bị hỏng hoặc không phải ZIP hợp lệ."
-        case .missingApp: detail = "Không tìm thấy Info.plist của app trong Payload."
-        case .ambiguousApp: detail = "IPA chứa nhiều app chính trong Payload."
-        case .invalidPlist: detail = "Info.plist của app không hợp lệ."
-        case .entryTooLarge: detail = "Metadata hoặc biểu tượng trong IPA vượt giới hạn đọc."
-        case .unsafePath: detail = "Đã chặn đường dẫn không an toàn trong IPA."
+        case .invalidArchive: return "File IPA bị hỏng hoặc không phải ZIP hợp lệ."
+        case .missingApp: return "Không tìm thấy Info.plist của app trong Payload."
+        case .ambiguousApp: return "IPA chứa nhiều app chính trong Payload."
+        case .invalidPlist: return "Info.plist của app không hợp lệ."
+        case .entryTooLarge: return "Metadata hoặc biểu tượng trong IPA vượt giới hạn đọc."
+        case .unsafePath: return "Đã chặn đường dẫn không an toàn trong IPA."
         }
-        return "[E_ADD_READ_IPA] \(detail)"
     }
 }
 

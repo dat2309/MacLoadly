@@ -7,19 +7,19 @@ enum DeviceConnectionError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .offline: return "[E_DEVICE_OFFLINE] iPhone không còn kết nối. Cắm lại cáp hoặc quét lại Wi-Fi."
-        case .timeout: return "[E_DEVICE_TIMEOUT] iPhone chưa phản hồi. Mở khóa máy và kiểm tra kết nối."
-        case .protocolError: return "[E_DEVICE_PROTOCOL] Phản hồi từ dịch vụ thiết bị không đúng định dạng."
-        case .identity: return "[E_DEVICE_ID] Thiết bị trên kết nối hiện tại có định danh khác iPhone đã chọn."
-        case .pairing: return "[E_DEVICE_PAIR] Cắm cáp, mở khóa iPhone và chọn Trust trong Finder trước khi tiếp tục."
-        case .tls: return "[E_DEVICE_TLS] Không xác minh được kênh bảo mật của iPhone đã ghép đôi."
-        case .service: return "[E_DEVICE_SERVICE] iPhone chưa cho phép mở dịch vụ. Mở khóa máy và kiểm tra Developer Mode."
-        case .upload: return "[E_DEVICE_UPLOAD] Không chép được IPA sang iPhone. Kiểm tra dung lượng và kết nối."
+        case .offline: return "iPhone không còn kết nối. Cắm lại cáp hoặc quét lại Wi-Fi."
+        case .timeout: return "iPhone chưa phản hồi. Mở khóa máy và kiểm tra kết nối."
+        case .protocolError: return "Phản hồi từ dịch vụ thiết bị không đúng định dạng."
+        case .identity: return "Thiết bị trên kết nối hiện tại có định danh khác iPhone đã chọn."
+        case .pairing: return "Cắm cáp, mở khóa iPhone và chọn Trust trong Finder trước khi tiếp tục."
+        case .tls: return "Không xác minh được kênh bảo mật của iPhone đã ghép đôi."
+        case .service: return "iPhone chưa cho phép mở dịch vụ. Mở khóa máy và kiểm tra Developer Mode."
+        case .upload: return "Không chép được IPA sang iPhone. Kiểm tra dung lượng và kết nối."
         }
     }
 }
 
-struct DevicePairing {
+struct DevicePairing: Sendable {
     let hostID: String
     let systemBUID: String?
     let certificate: Data?

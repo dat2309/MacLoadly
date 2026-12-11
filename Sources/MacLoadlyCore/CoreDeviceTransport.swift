@@ -315,13 +315,13 @@ private enum TransportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .command:
-            return "[E_COREDEVICE] CoreDevice chưa hoàn tất yêu cầu. Kiểm tra kết nối iPhone, Developer Mode và phiên bản iOS được Xcode hỗ trợ."
+            return "CoreDevice chưa hoàn tất yêu cầu. Kiểm tra kết nối iPhone, Developer Mode và phiên bản iOS được Xcode hỗ trợ."
         case .xcodeUnavailable:
             return "Nguồn CoreDevice cần Xcode đã cài trên Mac."
         case .identity:
             return "CoreDevice không xác nhận đúng iPhone đã ghép đôi."
         case .offline:
-            return "[E_DEVICE_OFFLINE] iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại."
+            return "iPhone đã ngắt kết nối. Bật Wi-Fi hoặc cắm cáp rồi quét lại."
         case .installUnavailable:
             return "Dịch vụ cài app qua Xcode chưa sẵn sàng. Kiểm tra Developer Mode và hỗ trợ iOS/DDI trong Xcode."
         }

@@ -20,7 +20,7 @@ public final class AppleProvisioning {
         case matchingProfile
     }
 
-    public struct Assets {
+    public struct Assets: Sendable {
         public let team: String
         public let bundleID: String
         public let expires: Date
@@ -52,14 +52,14 @@ public final class AppleProvisioning {
         let knownEmail: String?
         if let expectedAccount {
             guard let email = account.email(forSigningAccount: expectedAccount) else {
-                throw EngineFailure("[E_AUTH_REQUIRED] Thêm lại tài khoản Apple đã ký app này để gia hạn.")
+                throw EngineFailure("Thêm lại tài khoản Apple đã ký app này để gia hạn.")
             }
             knownEmail = email
         } else {
             knownEmail = expectedTeam.flatMap(account.accountForTeam)
         }
         guard let email = try knownEmail ?? account.activeEmail() else {
-            throw EngineFailure("[E_AUTH_REQUIRED] Đăng nhập Apple trước khi ký IPA.")
+            throw EngineFailure("Đăng nhập Apple trước khi ký IPA.")
         }
         let team: String
         if let saved = teams[email], expectedTeam == nil || saved == expectedTeam { team = saved }
@@ -67,9 +67,9 @@ public final class AppleProvisioning {
             progress(.checkingTeam)
             guard let first = try await account.signingTeam(email: email, expectedTeam: expectedTeam)?["teamId"] as? String else {
                 if expectedTeam != nil {
-                    throw EngineFailure("[E_REFRESH_TEAM] Tài khoản Apple này không còn quyền truy cập team đã ký app.")
+                    throw EngineFailure("Tài khoản Apple này không còn quyền truy cập team đã ký app.")
                 }
-                throw EngineFailure("[E_CERT_TEAM] Không tìm thấy team phát triển của Apple.")
+                throw EngineFailure("Không tìm thấy team phát triển của Apple.")
             }
             if expectedTeam == nil { teams[email] = first }
             team = first
@@ -124,7 +124,7 @@ public final class AppleProvisioning {
             try await submitCSR(generated.request, machineID: requestID, team: team, email: email)
         } catch let rejection as DeveloperRejection where rejection.code == 7460 ||
             rejection.reason.localizedCaseInsensitiveContains("already have a current") {
-            throw EngineFailure("[E_CERT_LIMIT] Apple đã có chứng chỉ Development đang dùng. Nhập file .p12 của chứng chỉ vào phiên MacLoadly để ký tiếp.")
+            throw EngineFailure("Apple đã có chứng chỉ Development đang dùng. Nhập file .p12 của chứng chỉ vào phiên MacLoadly để ký tiếp.")
         }
         progress(.checkingIssuedCertificate)
         let updated = try await account.listCertificates(team: team, email: email)
@@ -135,7 +135,7 @@ public final class AppleProvisioning {
             vault.write(try JSONEncoder().encode(saved), to: cache)
             return saved.material
         }
-        throw EngineFailure("[E_CERT_ISSUE] Apple chưa trả về chứng chỉ khớp với khóa MacLoadly vừa tạo.")
+        throw EngineFailure("Apple chưa trả về chứng chỉ khớp với khóa MacLoadly vừa tạo.")
     }
 
     private func submitCSR(_ request: String, machineID: String, team: String, email: String) async throws {
@@ -182,7 +182,7 @@ public final class AppleProvisioning {
         for field in ["appIdId", "appIdPlatform", "identifier"] {
             if let identifier = app[field] as? String, !identifier.isEmpty { return identifier }
         }
-        throw EngineFailure("[E_APP_ID] Apple chưa trả về App ID hợp lệ.")
+        throw EngineFailure("Apple chưa trả về App ID hợp lệ.")
     }
 
     private func download(team: String, email: String, bundleID: String, appID: String,
@@ -192,7 +192,7 @@ public final class AppleProvisioning {
         let response = try await account.request("ios/downloadTeamProvisioningProfile.action", team: team,
                                                   parameters: ["appIdId": appID], email: email)
         guard let profile = (response["provisioningProfile"] as? [String: Any])?["encodedProfile"] as? Data else {
-            throw EngineFailure("[E_SIGN_PROFILE] Apple chưa trả về provisioning profile.")
+            throw EngineFailure("Apple chưa trả về provisioning profile.")
         }
         progress(.verifyingProfile)
         let decoded = try IPAInspection.verifiedProfile(profile)
@@ -203,7 +203,7 @@ public final class AppleProvisioning {
               (decoded["ProvisionedDevices"] as? [String])?.contains(where: {
                   RenewalPolicy.deviceKey($0) == RenewalPolicy.deviceKey(udid)
               }) == true else {
-            throw EngineFailure("[E_SIGN_PROFILE] Provisioning profile không khớp thiết bị, team hoặc chứng chỉ ký.")
+            throw EngineFailure("Provisioning profile không khớp thiết bị, team hoặc chứng chỉ ký.")
         }
         return Assets(team: team, bundleID: bundleID, expires: expiry, profileID: decoded["UUID"] as? String,
                       importedIdentity: imported, profile: profile, material: material, email: email, appID: appID)

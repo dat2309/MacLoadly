@@ -68,6 +68,13 @@ struct Library: Decodable, Equatable {
     var device_error: String
     var security: SecurityStatus
     var accounts: [AppleAccount.SavedAccount]? = nil
+
+    func isMissingSigningAccount(for app: ManagedApp) -> Bool {
+        guard app.signed_only != true else { return false }
+        guard account.signed_in else { return true }
+        guard let signingAccount = app.signing_account, let accounts else { return false }
+        return !accounts.contains { EngineVault.accountSlug($0.email) == signingAccount }
+    }
 }
 enum BackendError: LocalizedError {
     case message(String)
@@ -124,12 +131,29 @@ enum Backend {
                 let file = root.appendingPathComponent("session-v2.enc")
                 try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
                 return try await vault.withPersistence(to: file) {
-                    try await JSONSerialization.data(withJSONObject: coordinator.run(fields, renewalProgress: renewalProgress))
+                    try await coordinator.run(fields, renewalProgress: renewalProgress)
                 }
             }
         }.value
     }
 
+}
+
+private final class RenewalProgressBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: [String: RenewalProgress] = [:]
+
+    func store(_ update: RenewalProgress) {
+        lock.withLock { latest[update.appID] = update }
+    }
+
+    func take() -> [String: RenewalProgress] {
+        lock.withLock {
+            let pending = latest
+            latest = [:]
+            return pending
+        }
+    }
 }
 
 @MainActor final class Model: ObservableObject {
@@ -142,7 +166,8 @@ enum Backend {
 
     @Published var library: Library?
     @Published var busy = false
-    @Published private(set) var renewalProgress: RenewalProgress?
+    @Published private(set) var isRenewingAll = false
+    @Published private(set) var renewalProgress: [String: RenewalProgress] = [:]
     @Published private var loadingAccountIDs: Set<String>?
     @Published var message = "Đang tải thư viện…"
     @Published var error: String?
@@ -155,6 +180,7 @@ enum Backend {
     @Published private(set) var updatingLoginItem = false
     @Published private var loginItemError: String?
     @Published private(set) var checkIntervalMinutes: Int
+    @Published private(set) var nextCheckDate: Date?
     @Published private(set) var diagnostic: DiagnosticReport?
     @Published private(set) var diagnosticFailure: DiagnosticReport.Check?
     @Published private(set) var diagnosing = false
@@ -162,6 +188,7 @@ enum Backend {
     @Published var verificationMethod = ""
     @Published var verificationDestination = ""
     private var timer: Timer?
+    private var lastCheckDate: Date?
     private let preferences: UserDefaults
     private var wakeObserver: NSObjectProtocol?
     let wifi = WifiBrowser()
@@ -169,6 +196,8 @@ enum Backend {
     private var backgroundWork: Task<Void, Never>?
     private var ipaPreviewTask: Task<Void, Never>?
     private var isChoosingFile = false
+
+    var requiresSignIn: Bool { library?.account.signed_in == false }
 
     var isLoadingInitialAccount: Bool {
         library == nil && (error == nil || loadingAccountIDs != nil)
@@ -228,23 +257,28 @@ enum Backend {
         guard minutes != checkIntervalMinutes else { return }
         preferences.set(minutes, forKey: Self.checkIntervalKey)
         checkIntervalMinutes = minutes
-        if timer != nil { scheduleCheckTimer() }
+        if timer != nil { scheduleCheckTimer(after: lastCheckDate ?? Date()) }
     }
 
-    private func scheduleCheckTimer() {
+    private func scheduleCheckTimer(after checkDate: Date = Date()) {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(
-            withTimeInterval: TimeInterval(checkIntervalMinutes) * 60, repeats: true
-        ) { [weak self] _ in
+        let interval = TimeInterval(checkIntervalMinutes) * 60
+        let fireDate = max(Date(), checkDate.addingTimeInterval(interval))
+        let checkTimer = Timer(fire: fireDate, interval: interval, repeats: true) { [weak self] firedTimer in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.timer === firedTimer else { return }
+                self.nextCheckDate = firedTimer.fireDate
                 await self.backgroundWork?.value
+                guard self.timer === firedTimer else { return }
                 await self.perform("tick", quiet: true)
             }
         }
+        timer = checkTimer
+        RunLoop.main.add(checkTimer, forMode: .default)
+        nextCheckDate = checkTimer.fireDate
     }
 
-    func apply(_ data: Data) throws {
+    func apply(_ data: Data, completedCheck: Bool = false) throws {
         let firstLoad = library == nil
         let snapshot = try JSONDecoder().decode(Library.self, from: data)
         if library != snapshot { library = snapshot }
@@ -253,11 +287,20 @@ enum Backend {
         }
         updateSelectedPhone()
 
+        if completedCheck {
+            let checkedAt = Date()
+            lastCheckDate = checkedAt
+            if timer != nil { scheduleCheckTimer(after: checkedAt) }
+        }
         let failed = snapshot.apps.filter { !($0.last_error ?? "").isEmpty }.count
-        let summary =
-            failed > 0
-            ? "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới."
-            : "Đã kiểm tra lúc \(Date().formatted(date: .omitted, time: .shortened))"
+        let summary: String
+        if failed > 0 {
+            summary = "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới."
+        } else if let lastCheckDate {
+            summary = "Đã kiểm tra lúc \(lastCheckDate.formatted(date: .omitted, time: .shortened))"
+        } else {
+            summary = "Đã cập nhật trạng thái."
+        }
         if message != summary { message = summary }
     }
 
@@ -318,6 +361,13 @@ enum Backend {
         }
     }
 
+    func renewAll() async {
+        guard !busy, !isRenewingAll, !Task.isCancelled else { return }
+        isRenewingAll = true
+        defer { isRenewingAll = false }
+        await perform("refresh")
+    }
+
     func perform(_ action: String, fields: [String: Any] = [:], quiet: Bool = false) async {
         await runWork(quiet: quiet) { [self] in
             let reportsRenewal = !quiet && (action == "refresh" || action == "tick")
@@ -332,7 +382,7 @@ enum Backend {
             }
             defer {
                 if loadsAccounts { loadingAccountIDs = nil }
-                if reportsRenewal { renewalProgress = nil }
+                if reportsRenewal { renewalProgress.removeAll() }
             }
             if !quiet {
                 if error != nil { error = nil }
@@ -347,7 +397,7 @@ enum Backend {
                 request["action"] = action
                 request["bonjour"] = wifi.endpoints
                 let data = try await (reportsRenewal ? requestRenewal(request) : Backend.request(request))
-                try apply(data)
+                try apply(data, completedCheck: action == "tick")
                 if error != nil { error = nil }
             } catch {
                 let description = error.localizedDescription
@@ -362,14 +412,19 @@ enum Backend {
     }
 
     private func requestRenewal(_ fields: [String: Any]) async throws -> Data {
-        let (updates, continuation) = AsyncStream<RenewalProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (updates, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let pending = RenewalProgressBuffer()
         let response = Task {
             defer { continuation.finish() }
             return try await Backend.request(fields) { progress in
-                continuation.yield(progress)
+                pending.store(progress)
+                continuation.yield(())
             }
         }
-        for await update in updates { renewalProgress = update }
+        for await _ in updates {
+            let batch = pending.take()
+            if !batch.isEmpty { renewalProgress.merge(batch) { _, newest in newest } }
+        }
         return try await response.value
     }
 
@@ -588,6 +643,12 @@ enum Backend {
     }
 }
 
+private func cleanSavedErrorMessage(_ message: String) -> String {
+    message.replacingOccurrences(
+        of: #"^\s*(?:\[[A-Za-z0-9_-]+\][ \t]+)+|(?<!\S)\[E_[A-Z0-9_]+\](?:[ \t]+|$)"#,
+        with: "", options: .regularExpression)
+}
+
 func readableDate(_ value: String?) -> String {
     guard let value else { return "Chưa xác định" }
     let formatter = ISO8601DateFormatter()
@@ -653,8 +714,9 @@ struct AppleAccountLoadingIndicator: View {
     }
 }
 
-private struct ManagedAppExpiry {
-    private static let day: TimeInterval = 24 * 60 * 60
+struct ManagedAppExpiry {
+    private static let hour: TimeInterval = 60 * 60
+    private static let day: TimeInterval = 24 * hour
     private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -666,8 +728,7 @@ private struct ManagedAppExpiry {
     private let date: Date
     private let remaining: TimeInterval
 
-    init?(_ value: String?, now: Date) {
-        guard let date = try? RenewalPolicy.date(value) else { return nil }
+    init(_ date: Date, now: Date) {
         self.date = date
         remaining = date.timeIntervalSince(now)
     }
@@ -680,14 +741,49 @@ private struct ManagedAppExpiry {
 
     var remainingLabel: String {
         if remaining <= 0 { return "Đã hết hạn" }
-        if remaining < Self.day { return "Dưới 1 ngày" }
-        return "\(Int(remaining / Self.day)) ngày"
+        if remaining < Self.hour { return "Dưới 1 giờ" }
+
+        let hours = Int(remaining.truncatingRemainder(dividingBy: Self.day) / Self.hour)
+        if remaining < Self.day { return "\(hours) giờ" }
+
+        let days = Int(remaining / Self.day)
+        let dayLabel = "\(days) ngày"
+        return hours > 0 ? "\(dayLabel) \(hours) giờ" : dayLabel
     }
 
     var tint: Color {
         if remaining > 4 * Self.day { return MacLoadlyTheme.success }
         if remaining >= 2 * Self.day { return MacLoadlyTheme.warning }
         return MacLoadlyTheme.danger
+    }
+}
+
+struct ManagedAppExpiryBadge: View {
+    let expiry: ManagedAppExpiry
+
+    var body: some View {
+        let tint = expiry.tint
+        Text(expiry.remainingLabel)
+            .font(.caption.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .fixedSize()
+            .background {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        tint.opacity(0.07)
+                        tint.opacity(0.22).frame(
+                            width: geometry.size.width * expiry.remainingFraction)
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .overlay { Capsule().strokeBorder(tint.opacity(0.28)) }
+            .accessibilityLabel(
+                expiry.remainingFraction > 0
+                    ? "Còn lại \(expiry.remainingLabel.lowercased())" : expiry.remainingLabel)
     }
 }
 
@@ -776,10 +872,47 @@ struct ContentView: View {
         !model.busy && activePhone != nil && activePhone?.ready != false
     }
 
-    private var signedIn: Bool { model.library?.account.signed_in == true }
     private var savedAccounts: [AppleAccount.SavedAccount] { model.library?.accounts ?? [] }
 
     var body: some View {
+        Group {
+            if model.requiresSignIn {
+                ScrollView {
+                    LoginView(isRequired: true)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
+                }
+            } else if model.library != nil {
+                dashboard
+            } else {
+                initialAccountView
+            }
+        }
+        .buttonStyle(MacLoadlyButtonStyle(.automatic))
+        .frame(minWidth: 720, minHeight: 560)
+        .background { MacLoadlyTheme.background.ignoresSafeArea() }
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .preferredColorScheme(.dark)
+    }
+
+    private var initialAccountView: some View {
+        VStack(spacing: 12) {
+            if model.isLoadingInitialAccount {
+                AppleAccountLoadingIndicator()
+            } else if let error = model.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(MacLoadlyTheme.danger)
+                    .textSelection(.enabled)
+                Button("Thử lại") { Task { await model.perform("status") } }
+                    .macLoadlyPrimaryButtonStyle()
+                    .disabled(model.busy)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var dashboard: some View {
         HStack(spacing: 0) {
             if #available(macOS 14.0, *) {
                 sidebar.focusEffectDisabled()
@@ -810,11 +943,6 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(MacLoadlyButtonStyle(.automatic))
-        .frame(minWidth: 720, minHeight: 560)
-        .background { MacLoadlyTheme.background.ignoresSafeArea() }
-        .toolbarBackground(.hidden, for: .windowToolbar)
-        .preferredColorScheme(.dark)
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { break }
@@ -934,7 +1062,7 @@ struct ContentView: View {
                 .accessibilityLabel(status.label)
             VStack(alignment: .leading, spacing: 4) {
                 Text(check.name).font(.headline)
-                Text(check.message)
+                Text(cleanSavedErrorMessage(check.message))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -1032,15 +1160,31 @@ struct ContentView: View {
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             if section == .managedApps {
-                Button("Gia hạn tất cả") { Task { await model.perform("refresh") } }
-                    .disabled(
-                        model.busy
-                            || model.library?.apps.contains(where: { $0.signed_only != true })
-                                != true
-                    )
-            } else if section == .install && model.isLoadingInitialAccount {
-                AppleAccountLoadingIndicator()
-            } else if section == .install, let account = model.library?.account, account.signed_in {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    let library = model.library
+                    let devices = library?.devices ?? []
+                    let readyIDs = Set(
+                        devices.filter { $0.ready != false }.map { RenewalPolicy.deviceKey($0.udid) })
+                    let hasEligibleApp = library.map { library in
+                        library.apps.contains { app in
+                            app.signed_only != true
+                                && !library.isMissingSigningAccount(for: app)
+                                && readyIDs.contains(RenewalPolicy.deviceKey(app.udid))
+                                && RenewalPolicy.permitsManualRenewal(
+                                    expiration: try? RenewalPolicy.date(app.expires_at), now: context.date)
+                        }
+                    } ?? false
+                    HStack(spacing: 8) {
+                        if model.isRenewingAll {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .accessibilityLabel("Đang gia hạn tất cả")
+                        }
+                        Button("Gia hạn tất cả") { Task { await model.renewAll() } }
+                            .disabled(model.busy || model.isRenewingAll || !hasEligibleApp)
+                    }
+                }
+            } else if section == .install, let account = model.library?.account {
                 if model.isRefreshingAccount(account.email) {
                     AppleAccountLoadingIndicator(showsLabel: false)
                 }
@@ -1073,9 +1217,6 @@ struct ContentView: View {
                 }
                 .help("Tài khoản dùng để ký IPA mới")
                 .disabled(model.busy)
-            } else if section == .install && model.library == nil {
-                Text("Chưa tải được tài khoản").font(MacLoadlyTheme.buttonFont)
-                    .foregroundStyle(MacLoadlyTheme.warning)
             }
         }
         .padding(.horizontal, 28).padding(.vertical, 16)
@@ -1098,13 +1239,6 @@ struct ContentView: View {
     private var appleAccount: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
-                if model.isLoadingInitialAccount {
-                    AppleAccountLoadingIndicator()
-                } else if savedAccounts.isEmpty {
-                    Text(model.library == nil ? "Chưa tải được tài khoản" : "Chưa đăng nhập")
-                        .foregroundStyle(
-                            model.library == nil ? MacLoadlyTheme.warning : Color.secondary)
-                }
                 Spacer()
                 Group {
                     if !savedAccounts.isEmpty {
@@ -1122,30 +1256,28 @@ struct ContentView: View {
                     }
                     .macLoadlyPrimaryButtonStyle()
                 }
-                .disabled(model.busy || model.library == nil)
+                .disabled(model.busy)
             }
 
             ForEach(savedAccounts) { saved in
                 appleAccountCard(saved)
             }
 
-            if signedIn {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Chứng chỉ ký").font(.headline)
-                    if model.library?.account.xcode_identity == true {
-                        Label("Đã nhập chứng chỉ Xcode", systemImage: "checkmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(MacLoadlyTheme.success)
-                    }
-                    HStack(spacing: 8) {
-                        Button("Nhập chứng chỉ Xcode…", action: chooseIdentity)
-                        Button("Quản lý chứng chỉ…") { certificateSheet = true }
-                    }.disabled(model.busy)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Chứng chỉ ký").font(.headline)
+                if model.library?.account.xcode_identity == true {
+                    Label("Đã nhập chứng chỉ Xcode", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(MacLoadlyTheme.success)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+                HStack(spacing: 8) {
+                    Button("Nhập chứng chỉ Xcode…", action: chooseIdentity)
+                    Button("Quản lý chứng chỉ…") { certificateSheet = true }
+                }.disabled(model.busy)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
         }
         .task(id: model.library?.accounts?.map(\.id)) {
             await model.refreshAccountsOnAppearance()
@@ -1411,17 +1543,12 @@ struct ContentView: View {
             }
             .disabled(!installReady || !preview.canInstall)
         }
-        if signedIn {
-            Button(
-                model.library?.account.xcode_identity == true
-                    ? "Ký bằng Xcode và cài" : "Ký và cài", action: model.installSelectedIPA
-            )
-            .macLoadlyPrimaryButtonStyle()
-            .disabled(!installReady || !preview.canInstall)
-        } else {
-            Button("Đăng nhập để ký") { loginSheet = true }
-                .disabled(model.busy || !preview.canInstall)
-        }
+        Button(
+            model.library?.account.xcode_identity == true
+                ? "Ký bằng Xcode và cài" : "Ký và cài", action: model.installSelectedIPA
+        )
+        .macLoadlyPrimaryButtonStyle()
+        .disabled(!installReady || !preview.canInstall)
     }
 
     private var managedApps: some View {
@@ -1446,8 +1573,7 @@ struct ContentView: View {
                             .font(.headline).foregroundStyle(.secondary)
                             .accessibilityAddTraits(.isHeader)
                         ForEach(appsByTeam[team] ?? []) { app in
-                            managedAppCard(
-                                app, expiry: ManagedAppExpiry(app.expires_at, now: context.date))
+                            managedAppCard(app, now: context.date)
                         }
                     }
                 }
@@ -1455,13 +1581,42 @@ struct ContentView: View {
         }
     }
 
-    private func managedAppCard(_ app: ManagedApp, expiry: ManagedAppExpiry?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func managedAppCard(_ app: ManagedApp, now: Date) -> some View {
+        let expiration = try? RenewalPolicy.date(app.expires_at)
+        let expiry = expiration.map { ManagedAppExpiry($0, now: now) }
+        let isWithinRenewalWindow = RenewalPolicy.permitsManualRenewal(expiration: expiration, now: now)
+        let isMissingSigningAccount = model.library?.isMissingSigningAccount(for: app) == true
+        let signingAccountHelp = "Đăng nhập lại tài khoản Apple đã ký app này."
+        let renewalHelp = isWithinRenewalWindow
+            ? "Gia hạn ứng dụng" : "Có thể gia hạn thủ công khi app còn tối đa 7 ngày."
+        let renewal = model.renewalProgress[app.id]
+        let isQueued = renewal?.stage == .queued
+        let (device, deviceName) = app.installationDevice(in: model.library?.devices ?? [])
+        let isDeviceReady = device != nil && device?.ready != false
+        let status: (title: String, icon: String, color: Color)
+        switch device {
+        case _ where isMissingSigningAccount:
+            status = ("Tài khoản ký đã đăng xuất", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
+        case nil:
+            status = ("Không có kết nối", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
+        case _ where !isDeviceReady:
+            status = ("Chưa sẵn sàng", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
+        default:
+            status = ("Sẵn sàng", "checkmark.circle.fill", MacLoadlyTheme.success)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 HStack(spacing: 6) {
                     IPAIcon(source: .managed(app.icon), size: 20, cornerRadius: 5, placeholderSize: 15)
                         .equatable()
                     Text(app.name ?? "Ứng dụng").font(.headline).lineLimit(1)
+                    Label(status.title, systemImage: status.icon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(status.color)
+                        .fixedSize()
+                        .padding(.leading, 4)
+                        .help(isMissingSigningAccount ? signingAccountHelp : status.title)
                 }
                 Spacer()
                 if app.signed_only == true {
@@ -1483,11 +1638,11 @@ struct ContentView: View {
                     .tint(MacLoadlyTheme.primary)
                 }
             }
-            Text(verbatim: "\(deviceName(for: app)) · \(app.udid)")
+            Text(verbatim: "\(deviceName) · \(app.udid)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            if let progress = model.renewalProgress, progress.appID == app.id {
+            if let progress = renewal, !isQueued {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text(progress.stage.label).foregroundStyle(.secondary)
@@ -1501,9 +1656,9 @@ struct ContentView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Tiến độ gia hạn ước tính")
                 .accessibilityValue("\(progress.stage.label) \(progress.percent)%")
-            } else if let error = app.last_error, !error.isEmpty {
-                Text(error).font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(
-                    .enabled)
+            } else if !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
+                Text(cleanSavedErrorMessage(error))
+                    .font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(.enabled)
             }
             let expiryStatus = Group {
                 if let expiry {
@@ -1511,7 +1666,7 @@ struct ContentView: View {
                         Text("Hết hạn \(expiry.formattedDate)")
                             .font(.caption)
                             .monospacedDigit()
-                        managedExpiryBadge(expiry)
+                        ManagedAppExpiryBadge(expiry: expiry)
                     }
                 } else {
                     Text(app.signed_only == true ? "Đã xác nhận app có trên iPhone" : "Chưa rõ hạn")
@@ -1526,12 +1681,19 @@ struct ContentView: View {
                     Label("Ngừng quản lý", systemImage: "minus.circle")
                         .foregroundStyle(MacLoadlyTheme.danger)
                 }
-                if app.signed_only != true {
+                if isQueued {
+                    Text(RenewalProgress.Stage.queued.label)
+                        .font(MacLoadlyTheme.buttonFont)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if app.signed_only != true {
                     Button {
                         Task { await model.perform("refresh", fields: ["id": app.id]) }
                     } label: {
                         Label("Gia hạn", systemImage: "arrow.clockwise")
                     }
+                    .disabled(isMissingSigningAccount || !isDeviceReady || !isWithinRenewalWindow)
+                    .help(isMissingSigningAccount ? signingAccountHelp : renewalHelp)
                 }
             }
             ViewThatFits(in: .horizontal) {
@@ -1549,39 +1711,6 @@ struct ContentView: View {
         .padding(14)
         .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 12))
         .disabled(model.busy)
-    }
-
-    private func managedExpiryBadge(_ expiry: ManagedAppExpiry) -> some View {
-        let tint = expiry.tint
-        return Text(expiry.remainingLabel)
-            .font(.caption.weight(.semibold))
-            .monospacedDigit()
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .fixedSize()
-            .background {
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        tint.opacity(0.07)
-                        tint.opacity(0.22).frame(
-                            width: geometry.size.width * expiry.remainingFraction)
-                    }
-                    .clipShape(Capsule())
-                }
-            }
-            .overlay { Capsule().strokeBorder(tint.opacity(0.28)) }
-            .accessibilityLabel(
-                expiry.remainingFraction > 0
-                    ? "Còn lại \(expiry.remainingLabel.lowercased())" : expiry.remainingLabel)
-    }
-
-    private func deviceName(for app: ManagedApp) -> String {
-        let udid = RenewalPolicy.deviceKey(app.udid)
-        let connected = model.library?.devices.first { RenewalPolicy.deviceKey($0.udid) == udid }
-        return ManagedApp.knownDeviceName(connected?.name)
-            ?? ManagedApp.knownDeviceName(app.device_name)
-            ?? "Thiết bị"
     }
 
     private func chooseIdentity() {
@@ -1658,7 +1787,7 @@ private enum LocalFilePicker {
     private static var pickerError: BackendError { .message("Không mở được hộp chọn file.") }
 }
 
-private struct IPAIcon: View, Equatable {
+struct IPAIcon: View, Equatable {
     enum Source: Equatable {
         case preview(Data?)
         case managed(String?)
@@ -1864,6 +1993,7 @@ struct CertificateView: View {
 }
 
 struct LoginView: View {
+    var isRequired = false
     @EnvironmentObject var model: Model
     @Environment(\.dismiss) private var dismiss
     @State private var email = ""
@@ -1941,14 +2071,27 @@ struct LoginView: View {
 
     private var loginActions: some View {
         HStack {
-            Button {
-                password = ""
-                code = ""
-                dismiss()
-            } label: {
-                Label("Đóng", systemImage: "xmark")
+            if !isRequired {
+                Button {
+                    password = ""
+                    code = ""
+                    dismiss()
+                } label: {
+                    Label("Đóng", systemImage: "xmark")
+                }
+                .disabled(model.busy)
+            } else if awaitingCode {
+                Button("Đổi tài khoản") {
+                    password = ""
+                    code = ""
+                    needsCode = false
+                    choosingPhone = false
+                    selectedPhoneID = -1
+                    smsResendAvailableAt = .distantPast
+                    model.error = nil
+                }
+                .disabled(model.busy)
             }
-            .disabled(model.busy)
             Spacer()
             if model.busy { ProgressView().controlSize(.small) }
             Button {
@@ -1969,7 +2112,7 @@ struct LoginView: View {
                     if status == "authenticated" {
                         password = ""
                         code = ""
-                        dismiss()
+                        if !isRequired { dismiss() }
                     }
                 }
             } label: {
@@ -2043,6 +2186,10 @@ struct LoginView: View {
     }
 
     @objc private func toggleDashboard(_ button: NSStatusBarButton) {
+        guard model.library?.account.signed_in == true else {
+            showMainWindow()
+            return
+        }
         if dashboardPopover.isShown {
             let window = dashboardPopover.contentViewController?.view.window
             let isVisible = window?.isVisible == true && window?.isOnActiveSpace == true
@@ -2056,8 +2203,15 @@ struct LoginView: View {
         // The hosting view can still have a zero-sized frame on its first open.
         dashboardPopover.contentSize = view.fittingSize
         dashboardPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        if !dashboardPopover.isShown {
+        guard dashboardPopover.isShown else {
             showMainWindow()
+            return
+        }
+        Task {
+            await model.checkDevices(quiet: true)
+            if dashboardPopover.isShown {
+                dashboardPopover.contentSize = view.fittingSize
+            }
         }
     }
 
@@ -2075,7 +2229,7 @@ struct LoginView: View {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool)
         -> Bool
     {
-        if !flag { sender.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil) }
+        if !flag { showMainWindow() }
         return true
     }
 }

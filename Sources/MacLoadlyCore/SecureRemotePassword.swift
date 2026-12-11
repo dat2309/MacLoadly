@@ -264,11 +264,11 @@ private enum SRPError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .library: return "[E_APPLE_SRP] Không mở được thư viện mã hóa hệ thống."
-        case .randomness, .arithmetic: return "[E_APPLE_SRP] Không tính được khóa phiên Apple."
-        case .unsupported: return "[E_APPLE_SRP] Apple yêu cầu giao thức SRP chưa được hỗ trợ."
-        case .challenge: return "[E_APPLE_SRP] Thử thách SRP từ Apple không hợp lệ."
-        case .serverProof: return "[E_APPLE_SRP] Không xác minh được bằng chứng phiên của máy chủ Apple."
+        case .library: return "Không mở được thư viện mã hóa hệ thống."
+        case .randomness, .arithmetic: return "Không tính được khóa phiên Apple."
+        case .unsupported: return "Apple yêu cầu giao thức SRP chưa được hỗ trợ."
+        case .challenge: return "Thử thách SRP từ Apple không hợp lệ."
+        case .serverProof: return "Không xác minh được bằng chứng phiên của máy chủ Apple."
         }
     }
 }

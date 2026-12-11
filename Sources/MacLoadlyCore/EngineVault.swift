@@ -40,7 +40,7 @@ public final class EngineVault {
     func json(_ path: String) throws -> [String: Any]? {
         guard let data = try read(path) else { return nil }
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw EngineFailure("[E_SESSION_FORMAT] Không đọc được dữ liệu phiên trong bộ nhớ.")
+            throw EngineFailure("Không đọc được dữ liệu phiên trong bộ nhớ.")
         }
         return value
     }
