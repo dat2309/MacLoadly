@@ -12,7 +12,7 @@ Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme 
 
 1. Cắm iPhone, mở khóa và chọn **Trust This Computer** khi Finder hoặc iPhone hỏi.
 2. Bật **Developer Mode** nếu iOS yêu cầu.
-3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. Bạn cần đăng nhập lại sau khi thoát app và nhập lại file .p12 nếu dùng chứng chỉ Xcode.
+3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. MacLoadly tự mở phiên đã lưu khi khởi động. Apple có thể yêu cầu đăng nhập lại khi phiên hết hạn.
 4. Chọn thiết bị, bấm **Thêm IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn.
 5. Bật **Tự gia hạn mỗi 24 giờ**. Có thể bật **Mở MacLoadly khi đăng nhập Mac** trong phần cài đặt.
 
@@ -37,13 +37,13 @@ MacLoadly giữ nguyên định dạng dữ liệu để mở được thư vi�
 
 - `~/Library/Application Support/NTDLoadly/library.json` lưu app, thiết bị, thời hạn và lịch thử lại.
 - Thư mục `IPAs` giữ bản sao IPA nguồn để dùng khi gia hạn.
-- MacLoadly giữ phiên Apple, trạng thái 2FA, chứng chỉ và khóa ký, định danh anisette và dữ liệu ghép đôi của phiên trong bộ nhớ. Đăng xuất hoặc thoát app sẽ kết thúc phiên. Tự gia hạn tiếp tục sau khi bạn đăng nhập lại.
+- `session-v2.enc` lưu phiên Apple và khóa ký đã mã hóa. `session.key` chứa khóa mở phiên tự động. Cả hai file có quyền `0600`. Đăng xuất xóa dữ liệu phiên khỏi kho.
 - `network-audit.jsonl` ghi tên miền, đường dẫn API và kết quả kiểm tra chính sách mạng. Mật khẩu, mã xác thực và token đi qua luồng xác thực Apple trong Swift.
 
 Nếu Apple báo lỗi 7460 do đã có chứng chỉ Development đang dùng, nhập lại file .p12 tương ứng. MacLoadly chỉ thu hồi chứng chỉ khi bạn chọn và xác nhận trong giao diện. Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
 
 ## Mã nguồn
 
-- `Sources/MacLoadly` chứa giao diện, điều phối thao tác, phiên trong bộ nhớ và thư viện.
+- `Sources/MacLoadly` chứa giao diện, điều phối thao tác, kho phiên mã hóa và thư viện.
 - `Sources/MacLoadlyCore` chứa xác thực Apple, provisioning, ký IPA, lập lịch và giao tiếp thiết bị.
 - `Sources/MacLoadlyDevice` cung cấp công cụ Swift nhận yêu cầu qua stdin để kiểm tra bộ ký và giao tiếp thiết bị.

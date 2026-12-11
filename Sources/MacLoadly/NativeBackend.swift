@@ -281,7 +281,7 @@ final class NativeBackend {
         let sign = IPASigner.available && FileManager.default.isReadableFile(atPath: intermediate.path)
         let ca = FileManager.default.isReadableFile(atPath: caBundle.path)
         return ["checks": [
-            ["name": "Phiên Apple", "status": "ok", "message": "Chỉ dùng bộ nhớ trong tiến trình MacLoadly."],
+            ["name": "Phiên Apple", "status": "ok", "message": "Phiên được mã hóa bằng khóa lưu cục bộ."],
             ["name": "Ký IPA", "status": sign ? "ok" : "error", "message": "Security.framework"],
             ["name": "Chứng chỉ TLS", "status": ca ? "ok" : "error", "message": "Chứng chỉ Apple đóng gói trong ứng dụng."],
             ["name": "Thiết bị", "status": report.devices.contains(where: \.ready) ? "ok" : "warn",

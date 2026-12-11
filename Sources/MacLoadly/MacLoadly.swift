@@ -76,7 +76,11 @@ enum Backend {
             return try await OperationLock.withAsyncLock(at: root) {
                 let coordinator = NativeBackend(root: root, resources: resources, vault: vault,
                                                 bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
-                return try await JSONSerialization.data(withJSONObject: coordinator.run(fields))
+                let file = root.appendingPathComponent("session-v2.enc")
+                try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
+                return try await vault.withPersistence(to: file) {
+                    try await JSONSerialization.data(withJSONObject: coordinator.run(fields))
+                }
             }
         }.value
     }
@@ -385,6 +389,7 @@ struct ContentView: View {
             }.padding(24).frame(width: 460).interactiveDismissDisabled(model.busy)
         }
         .sheet(isPresented: $loginSheet) { LoginView().environmentObject(model) }
+
         .sheet(isPresented: Binding(get: { !model.diagnostic.isEmpty }, set: { if !$0 { model.diagnostic = "" } })) {
             VStack {
                 ScrollView { Text(model.diagnostic).font(.system(.caption, design: .monospaced)).textSelection(.enabled).padding() }
@@ -719,7 +724,7 @@ struct LoginView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Đăng nhập Apple").font(.title2.bold())
-            Text("Phiên Apple, dữ liệu 2FA và khóa ký chỉ nằm trong bộ nhớ khi MacLoadly chạy. Bạn cần đăng nhập lại sau khi thoát app.")
+            Text("Phiên Apple và khóa ký được lưu trong kho mã hóa. Mật khẩu Apple và mã 2FA chỉ dùng trong lúc xác thực.")
                 .font(.callout).foregroundStyle(.secondary)
             Text("Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -809,7 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard !status.account.signed_in, status.security.anisette_provider == "mac-ani.jkcoxson.com" else {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }
-                    print("Signed app and in-memory Swift backend smoke test passed")
+                    print("Signed app and Swift backend smoke test passed")
                     Backend.finishSmokeTest(0)
                 } catch {
                     print("Security smoke test failed: \(error.localizedDescription)")
