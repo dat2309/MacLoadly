@@ -82,30 +82,13 @@ public final class AppleProvisioning {
                 return record.material
             }
         }
-        if let old = try vault.read("signing/\(slug)/identity.p12"),
-           let recovered = try? SigningIdentity.decodePKCS12(old, password: Self.machineName),
-           let row = server.first(where: { CertificateReview.certificateData($0) == recovered.cert_der }),
-           let serial = row["serialNumber"] as? String {
-            vault.write(try JSONEncoder().encode(CachedCertificate(serial: serial, key_pem: recovered.key_pem,
-                                                                   cert_der: recovered.cert_der)), to: cache)
-            return recovered
-        }
         let generated = try SigningKey.newRequest()
         let requestID = UUID().uuidString
         do {
             try await submitCSR(generated.request, machineID: requestID, team: team, email: email)
         } catch let rejection as DeveloperRejection where rejection.code == 7460 ||
             rejection.reason.localizedCaseInsensitiveContains("already have a current") {
-            // Apple can take a moment to retire a slot. Only the original
-            // engine-owned machine name participates in this recovery.
-            let current = try await account.listCertificates(team: team, email: email)
-            for row in current where row["machineName"] as? String == Self.machineName {
-                guard let serial = row["serialNumber"] as? String, !serial.isEmpty else { continue }
-                _ = try await account.request("ios/revokeDevelopmentCert.action", team: team,
-                                              parameters: ["serialNumber": serial], email: email)
-            }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
-            try await submitCSR(generated.request, machineID: requestID, team: team, email: email)
+            throw EngineFailure("[E_CERT_LIMIT] Apple đã có chứng chỉ Development đang dùng. Nhập file .p12 của chứng chỉ vào phiên MacLoadly để ký tiếp.")
         }
         let updated = try await account.listCertificates(team: team, email: email)
         for row in updated {

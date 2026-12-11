@@ -12,7 +12,7 @@ Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme 
 
 1. Cắm iPhone, mở khóa và chọn **Trust This Computer** khi Finder hoặc iPhone hỏi.
 2. Bật **Developer Mode** nếu iOS yêu cầu.
-3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. Nhập mật khẩu và mã xác thực trực tiếp trong app.
+3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. Bạn cần đăng nhập lại sau khi thoát app và nhập lại file .p12 nếu dùng chứng chỉ Xcode.
 4. Chọn thiết bị, bấm **Thêm IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn.
 5. Bật **Tự gia hạn mỗi 24 giờ**. Có thể bật **Mở MacLoadly khi đăng nhập Mac** trong phần cài đặt.
 
@@ -37,15 +37,13 @@ MacLoadly giữ nguyên định dạng dữ liệu để mở được thư vi�
 
 - `~/Library/Application Support/NTDLoadly/library.json` lưu app, thiết bị, thời hạn và lịch thử lại.
 - Thư mục `IPAs` giữ bản sao IPA nguồn để dùng khi gia hạn.
-- macOS Keychain lưu phiên Apple, trạng thái 2FA, chứng chỉ và khóa ký, định danh anisette và bản ghi ghép đôi thiết bị.
+- MacLoadly giữ phiên Apple, trạng thái 2FA, chứng chỉ và khóa ký, định danh anisette và dữ liệu ghép đôi của phiên trong bộ nhớ. Đăng xuất hoặc thoát app sẽ kết thúc phiên. Tự gia hạn tiếp tục sau khi bạn đăng nhập lại.
 - `network-audit.jsonl` ghi tên miền, đường dẫn API và kết quả kiểm tra chính sách mạng. Mật khẩu, mã xác thực và token đi qua luồng xác thực Apple trong Swift.
 
-Nút **Bảo vệ dữ liệu cũ** chuyển các phiên hoặc khóa từ file của phiên bản trước vào Keychain. App đọc lại để đối chiếu trước khi xóa file cũ. Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
+Nếu Apple báo lỗi 7460 do đã có chứng chỉ Development đang dùng, nhập lại file .p12 tương ứng. MacLoadly chỉ thu hồi chứng chỉ khi bạn chọn và xác nhận trong giao diện. Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
 
 ## Mã nguồn
 
-- `Sources/MacLoadly` chứa giao diện, điều phối thao tác, Keychain và thư viện.
+- `Sources/MacLoadly` chứa giao diện, điều phối thao tác, phiên trong bộ nhớ và thư viện.
 - `Sources/MacLoadlyCore` chứa xác thực Apple, provisioning, ký IPA, lập lịch và giao tiếp thiết bị.
 - `Sources/MacLoadlyDevice` cung cấp công cụ Swift nhận yêu cầu qua stdin để kiểm tra bộ ký và giao tiếp thiết bị.
-
-MacLoadly là dự án cá nhân. Các đường dẫn Keychain và thư viện được duy trì để tương thích dữ liệu hiện có.

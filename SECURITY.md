@@ -2,9 +2,9 @@
 
 ## Phiên Apple và khóa ký
 
-MacLoadly xác minh chữ ký gói ứng dụng trước khi đọc Keychain. App giữ định dạng kho cũ để bảo toàn phiên đăng nhập, chứng chỉ và bản ghi ghép đôi khi nâng cấp. Mục Keychain chứa khóa riêng, phiên Apple, dữ liệu chờ 2FA và định danh anisette. Mật khẩu và mã xác thực chỉ được sử dụng trong quá trình đăng nhập. App xóa các trường này khi đóng cửa sổ xác thực.
+MacLoadly xác minh chữ ký gói ứng dụng trước khi xử lý phiên Apple. Phiên Apple, dữ liệu chờ 2FA, chứng chỉ, khóa riêng, định danh anisette và dữ liệu ghép đôi được giữ trong bộ nhớ của tiến trình MacLoadly. Đăng xuất giải phóng dữ liệu phiên. Sau khi thoát app, cần đăng nhập và nhập lại file .p12 nếu dùng chứng chỉ Xcode. MacLoadly phiên bản này không đọc hoặc ghi kho phiên cũ trong Keychain hay trên đĩa.
 
-Mục **Bảo vệ dữ liệu cũ** chuyển phiên và khóa được lưu dưới dạng file sang Keychain rồi kiểm tra dữ liệu đọc lại. Nếu phát hiện xung đột, app giữ cả hai bản và báo lỗi. Các bản sao trong backup hoặc snapshot APFS phụ thuộc cấu hình macOS.
+Mật khẩu và mã xác thực được dùng trong quá trình đăng nhập. App xóa các trường này khi đóng cửa sổ xác thực.
 
 Bộ ký mở khóa trong bộ nhớ và kiểm tra chứng chỉ, team, thời hạn, UDID và Bundle ID với provisioning profile trước khi dùng. App giữ account và team gốc của một mục khi gia hạn. Khi nhập chứng chỉ Xcode, app đối chiếu với danh sách chứng chỉ của team tại Apple. Thao tác thu hồi thủ công yêu cầu xác nhận và đối chiếu lại tài khoản, team, serial và fingerprint.
 

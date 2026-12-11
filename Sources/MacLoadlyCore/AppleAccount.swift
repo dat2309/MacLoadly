@@ -42,11 +42,7 @@ public struct AppleAccount {
     }
 
     public func logout() {
-        vault.remove(Self.pendingPath)
-        for path in vault.files(under: Self.accountsPath) where (try? vault.json(path))?["email"] is String {
-            vault.remove(path)
-        }
-        vault.remove(Self.activePath)
+        vault.removeAll()
     }
 
     public func login(email: String, password: String, code: String? = nil) async throws -> [String: Any] {

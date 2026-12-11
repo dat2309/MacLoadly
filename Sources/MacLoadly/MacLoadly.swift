@@ -25,7 +25,7 @@ struct LoginReply: Decodable {
     var phones: [TrustedPhone]?
     var destination: String?
 }
-struct SecurityStatus: Decodable { var legacy_files: Int; var anisette_provider: String }
+struct SecurityStatus: Decodable { var anisette_provider: String }
 struct DeviceSnapshot: Decodable {
     var devices: [Phone]
     var device_error: String
@@ -45,6 +45,8 @@ enum BackendError: LocalizedError {
 }
 
 enum Backend {
+    // All requests sharing this vault are serialized by OperationLock.
+    private static let vault = EngineVault()
     static let smokeDataRoot = FileManager.default.temporaryDirectory.appendingPathComponent("MacLoadly-smoke-" + UUID().uuidString)
     static var isSmokeTest: Bool {
         CommandLine.arguments.contains("--security-smoke-test") || CommandLine.arguments.contains("--wifi-scan-smoke-test")
@@ -57,13 +59,13 @@ enum Backend {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
               let code, SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures)), nil) == errSecSuccess else {
-            throw BackendError.message("Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi đọc Keychain.")
+            throw BackendError.message("Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi xử lý phiên Apple.")
         }
     }
 
     static func request(_ fields: [String: Any]) async throws -> Data {
         return try await Task.detached(priority: .utility) {
-            // Validate bundled resources before loading credentials. Ad hoc signing
+            // Validate bundled resources before using session data. Ad hoc signing
             // detects modification; it is not developer identity/notarization.
             try checkBundleSignature()
             guard let resources = Bundle.main.resourceURL else {
@@ -72,14 +74,9 @@ enum Backend {
             let smoke = isSmokeTest
             let root = smoke ? smokeDataRoot : OperationLock.dataRoot
             return try await OperationLock.withAsyncLock(at: root) {
-                let vault = try EngineVault(smoke ? ["version": 1, "items": [String: Any]()] : CredentialVault.read())
                 let coordinator = NativeBackend(root: root, resources: resources, vault: vault,
                                                 bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
-                let result: Result<[String: Any], Error>
-                do { result = .success(try await coordinator.run(fields)) }
-                catch { result = .failure(error) }
-                if vault.changed && !smoke { try CredentialVault.write(vault.state) }
-                return try JSONSerialization.data(withJSONObject: result.get())
+                return try await JSONSerialization.data(withJSONObject: coordinator.run(fields))
             }
         }.value
     }
@@ -177,14 +174,6 @@ enum Backend {
             var request = fields
             request["action"] = action
             request["bonjour"] = wifi.endpoints
-            if action == "migrate" {
-                try await Task.detached(priority: .utility) {
-                    try Backend.checkBundleSignature()
-                    try LegacyCredentialMigration.migrate(read: { try CredentialVault.read() },
-                                                          write: { try CredentialVault.write($0) })
-                }.value
-                request["action"] = "status"
-            }
             let data = try await Backend.request(request)
             try apply(data)
             error = nil
@@ -353,13 +342,6 @@ struct ContentView: View {
             header
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    if (model.library?.security.legacy_files ?? 0) > 0 {
-                        HStack {
-                            Label("Có dữ liệu đăng nhập cũ cần chuyển sang Keychain", systemImage: "exclamationmark.shield")
-                            Spacer()
-                            Button("Bảo vệ dữ liệu cũ") { Task { await model.perform("migrate") } }.disabled(model.busy)
-                        }.padding(14).background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                    }
                     deviceCard
                     ipaCard
                     managedApps
@@ -737,7 +719,7 @@ struct LoginView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Đăng nhập Apple").font(.title2.bold())
-            Text("Mật khẩu không được lưu. Phiên Apple, dữ liệu 2FA và khóa ký được lưu trong Keychain trên Mac.")
+            Text("Phiên Apple, dữ liệu 2FA và khóa ký chỉ nằm trong bộ nhớ khi MacLoadly chạy. Bạn cần đăng nhập lại sau khi thoát app.")
                 .font(.callout).foregroundStyle(.secondary)
             Text("Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -814,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         print("Wi-Fi scan test failed: \(error)")
                         Backend.finishSmokeTest(1)
                     }
-                    print("GUI Wi-Fi scan \(attempt): Swift discovery OK with a synthetic vault")
+                    print("GUI Wi-Fi scan \(attempt): Swift discovery OK with a temporary session")
                 }
                 Backend.finishSmokeTest(0)
             }
@@ -827,7 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard !status.account.signed_in, status.security.anisette_provider == "mac-ani.jkcoxson.com" else {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }
-                    print("Signed app, Swift backend and synthetic Keychain smoke test passed")
+                    print("Signed app and in-memory Swift backend smoke test passed")
                     Backend.finishSmokeTest(0)
                 } catch {
                     print("Security smoke test failed: \(error.localizedDescription)")

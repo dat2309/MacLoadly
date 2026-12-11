@@ -30,11 +30,6 @@ final class NativeBackend {
         let action = fields["action"] as? String ?? "status"
         if action == "devices" { return await devices() }
         var state = try store.readLocked()
-        let legacy = try LegacyCredentialMigration.count(at: root)
-        if legacy > 0 && ["login", "request_sms", "install", "import_xcode_identity", "refresh",
-                           "list_certificates", "revoke_certificate"].contains(action) {
-            throw EngineFailure("Có dữ liệu đăng nhập cũ chưa được bảo vệ. Chọn “Bảo vệ dữ liệu cũ” trước khi tiếp tục.")
-        }
         switch action {
         case "status": break
         case "login":
@@ -59,13 +54,13 @@ final class NativeBackend {
         case "install_signed", "install":
             try await install(fields, signed: action == "install_signed", in: &state)
         case "tick", "refresh":
-            if legacy == 0 { try await renew(&state, force: action == "refresh", selected: fields["id"] as? String) }
+            try await renew(&state, force: action == "refresh", selected: fields["id"] as? String)
         case "doctor":
             return await diagnostics()
         default:
             throw EngineFailure("Thao tác MacLoadly không hợp lệ.")
         }
-        return try await snapshot(state, legacy: legacy)
+        return try await snapshot(state)
     }
 
     private func scanDevices() async -> NativeDeviceTransport.Scan {
@@ -90,12 +85,12 @@ final class NativeBackend {
         return device
     }
 
-    private func snapshot(_ state: [String: Any], legacy: Int) async throws -> [String: Any] {
+    private func snapshot(_ state: [String: Any]) async throws -> [String: Any] {
         var reply = state.merging(await devices()) { _, updated in updated }
         let email = try account.activeEmail()
         reply["account"] = ["signed_in": email != nil, "email": email ?? "",
                             "xcode_identity": SigningIdentity.hasImported(email: email, vault: vault)]
-        reply["security"] = ["legacy_files": legacy, "anisette_provider": AppleNetwork.anisetteHost]
+        reply["security"] = ["anisette_provider": AppleNetwork.anisetteHost]
         return reply
     }
 
@@ -151,6 +146,10 @@ final class NativeBackend {
         var apps = state["apps"] as? [[String: Any]] ?? []
         let renewable = apps.indices.filter { apps[$0]["signed_only"] as? Bool != true }
         guard !renewable.isEmpty, force || state["automatic"] as? Bool == true else { return }
+        guard try account.activeEmail() != nil else {
+            if force { throw EngineFailure("[E_AUTH_REQUIRED] Đăng nhập Apple để tiếp tục gia hạn.") }
+            return
+        }
         let connected = await scanDevices().devices.filter(\.ready).map(\.udid)
         for index in renewable {
             var entry = apps[index]
@@ -282,7 +281,7 @@ final class NativeBackend {
         let sign = IPASigner.available && FileManager.default.isReadableFile(atPath: intermediate.path)
         let ca = FileManager.default.isReadableFile(atPath: caBundle.path)
         return ["checks": [
-            ["name": "Keychain", "status": "ok", "message": "Đọc được kho lưu trữ MacLoadly."],
+            ["name": "Phiên Apple", "status": "ok", "message": "Chỉ dùng bộ nhớ trong tiến trình MacLoadly."],
             ["name": "Ký IPA", "status": sign ? "ok" : "error", "message": "Security.framework"],
             ["name": "Chứng chỉ TLS", "status": ca ? "ok" : "error", "message": "Chứng chỉ Apple đóng gói trong ứng dụng."],
             ["name": "Thiết bị", "status": report.devices.contains(where: \.ready) ? "ok" : "warn",

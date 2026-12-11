@@ -126,7 +126,7 @@ enum OperationLock {
         try FileManager.default.createDirectory(
             at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
         )
-        // One transaction covers the library, keychain and the install worker.
+        // One transaction covers the library, in-memory session and installation.
         let descriptor = open(root.appendingPathComponent("operation.lock").path, O_CREAT | O_CLOEXEC | O_RDWR, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {

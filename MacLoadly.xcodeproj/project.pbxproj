@@ -8,8 +8,6 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000001 /* MacLoadly.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* MacLoadly.swift */; };
-		A10000000000000000000002 /* CredentialVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* CredentialVault.swift */; };
-		A10000000000000000000003 /* LegacyCredentialMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* LegacyCredentialMigration.swift */; };
 		A10000000000000000000004 /* NativeBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* NativeBackend.swift */; };
 		A10000000000000000000005 /* WifiBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* WifiBrowser.swift */; };
 		A10000000000000000000006 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* LibraryStore.swift */; };
@@ -20,8 +18,6 @@
 
 /* Begin PBXFileReference section */
 		A20000000000000000000001 /* MacLoadly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLoadly.swift; sourceTree = "<group>"; };
-		A20000000000000000000002 /* CredentialVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialVault.swift; sourceTree = "<group>"; };
-		A20000000000000000000003 /* LegacyCredentialMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyCredentialMigration.swift; sourceTree = "<group>"; };
 		A20000000000000000000004 /* NativeBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBackend.swift; sourceTree = "<group>"; };
 		A20000000000000000000005 /* WifiBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WifiBrowser.swift; sourceTree = "<group>"; };
 		A20000000000000000000006 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
@@ -58,8 +54,6 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* MacLoadly.swift */,
-				A20000000000000000000002 /* CredentialVault.swift */,
-				A20000000000000000000003 /* LegacyCredentialMigration.swift */,
 				A20000000000000000000004 /* NativeBackend.swift */,
 				A20000000000000000000005 /* WifiBrowser.swift */,
 				A20000000000000000000006 /* LibraryStore.swift */,
@@ -145,8 +139,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* MacLoadly.swift in Sources */,
-				A10000000000000000000002 /* CredentialVault.swift in Sources */,
-				A10000000000000000000003 /* LegacyCredentialMigration.swift in Sources */,
 				A10000000000000000000004 /* NativeBackend.swift in Sources */,
 				A10000000000000000000005 /* WifiBrowser.swift in Sources */,
 				A10000000000000000000006 /* LibraryStore.swift in Sources */,
