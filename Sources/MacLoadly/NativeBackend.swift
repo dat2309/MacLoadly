@@ -362,6 +362,15 @@ final class NativeBackend {
             progress?(RenewalProgress(appID: selected, stage: .checkingDevice, percent: RenewalProgress.Stage.checkingDevice.percent))
         }
         let connected = await scanDevices().devices.filter(\.ready).map(\.udid)
+        if force, let selected, !selected.isEmpty {
+            guard let index = renewable.first(where: { apps[$0]["id"] as? String == selected }),
+                  let udid = apps[index]["udid"] as? String else {
+                throw EngineFailure("[E_REFRESH_APP] Không tìm thấy app có thể gia hạn trong thư viện.")
+            }
+            guard connected.contains(where: { RenewalPolicy.deviceKey($0) == RenewalPolicy.deviceKey(udid) }) else {
+                throw EngineFailure("[E_DEVICE] iPhone đã chọn chưa kết nối hoặc chưa sẵn sàng.")
+            }
+        }
         for index in renewable {
             var entry = apps[index]
             let id = entry["id"] as? String

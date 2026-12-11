@@ -62,19 +62,19 @@ public final class AppleProvisioning {
             throw EngineFailure("[E_AUTH_REQUIRED] Đăng nhập Apple trước khi ký IPA.")
         }
         let team: String
-        if let saved = teams[email] { team = saved }
+        if let saved = teams[email], expectedTeam == nil || saved == expectedTeam { team = saved }
         else {
             progress(.checkingTeam)
-            guard let first = try await account.firstTeam(email: email), !first.isEmpty else {
+            guard let first = try await account.signingTeam(email: email, expectedTeam: expectedTeam)?["teamId"] as? String else {
+                if expectedTeam != nil {
+                    throw EngineFailure("[E_REFRESH_TEAM] Tài khoản Apple này không còn quyền truy cập team đã ký app.")
+                }
                 throw EngineFailure("[E_CERT_TEAM] Không tìm thấy team phát triển của Apple.")
             }
-            teams[email] = first
+            if expectedTeam == nil { teams[email] = first }
             team = first
         }
-        guard expectedTeam == nil || team == expectedTeam else {
-            throw EngineFailure("[E_REFRESH_TEAM] Đăng nhập Apple ID đã ký app trước đây để gia hạn đúng team.")
-        }
-        try account.rememberTeam(team, email: email)
+        if expectedTeam == nil { try account.rememberTeam(team, email: email) }
         let imported = SigningIdentity.hasImported(email: email, vault: account.vault)
         let actualID = explicitBundleID ?? ((imported || bundleID.lowercased().hasSuffix("." + team.lowercased()))
             ? bundleID : bundleID + "." + team)
@@ -120,6 +120,7 @@ public final class AppleProvisioning {
         let requestID = UUID().uuidString
         do {
             progress(.requestingCertificate)
+            account.invalidateCertificateList(email: email)
             try await submitCSR(generated.request, machineID: requestID, team: team, email: email)
         } catch let rejection as DeveloperRejection where rejection.code == 7460 ||
             rejection.reason.localizedCaseInsensitiveContains("already have a current") {

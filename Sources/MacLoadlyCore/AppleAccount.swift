@@ -145,7 +145,7 @@ public struct AppleAccount {
         guard let email = try activeEmail() else {
             throw EngineFailure("[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển.")
         }
-        let cachePath = "signing/\(EngineVault.accountSlug(email))/certificate-list.json"
+        let cachePath = Self.certificateListPath(email)
         let savedTeam = try vault.json(Self.accountPath(email))?["team_id"] as? String
         if selection == nil, !forceReload, var cached = try? vault.json(cachePath),
            (cached["email"] as? String)?.caseInsensitiveCompare(email) == .orderedSame,
@@ -181,10 +181,13 @@ public struct AppleAccount {
         try await signingTeam(email: email)?["teamId"] as? String
     }
 
-    private func signingTeam(email: String) async throws -> [String: Any]? {
+    func signingTeam(email: String, expectedTeam: String? = nil) async throws -> [String: Any]? {
         let result = try await request("listTeams.action", email: email)
         let teams = (result["teams"] as? [[String: Any]] ?? []).filter {
             ($0["teamId"] as? String)?.isEmpty == false
+        }
+        if let expectedTeam {
+            return teams.first { $0["teamId"] as? String == expectedTeam }
         }
         let saved = try vault.json(Self.accountPath(email))?["team_id"] as? String
         return teams.first { $0["teamId"] as? String == saved } ?? teams.first
@@ -208,6 +211,14 @@ public struct AppleAccount {
     func listCertificates(team: String, email: String) async throws -> [[String: Any]] {
         let result = try await request("ios/listAllDevelopmentCerts.action", team: team, email: email)
         return result["certificates"] as? [[String: Any]] ?? []
+    }
+
+    func invalidateCertificateList(email: String) {
+        vault.remove(Self.certificateListPath(email))
+    }
+
+    private static func certificateListPath(_ email: String) -> String {
+        "signing/\(EngineVault.accountSlug(email))/certificate-list.json"
     }
 
     public func validateStoredSession() throws {
