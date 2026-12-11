@@ -19,14 +19,35 @@ public struct IPAPreview: Sendable {
 }
 
 public enum IPAInspection {
-    public static func preview(_ url: URL) throws -> IPAPreview {
-        try inspect(url).preview
+    public enum InspectionStep: Equatable, Sendable {
+        case scanningFiles(Int)
+        case readingAppInfo
+        case locatingExecutableAndIcons
+        case checkingEncryption
+        case readingIcon
+        case preparingPreview
+    }
+
+    public enum ExtractionStep: Equatable, Sendable {
+        case scanningArchive
+        case extractingEntries(completed: Int, total: Int)
+        case validatingFiles
+    }
+
+    public static func preview(_ url: URL, progress: (InspectionStep) -> Void = { _ in }) throws -> IPAPreview {
+        try inspect(url, progress: progress).preview
     }
 
     public struct SignedInfo: Encodable {
         public let bundle_id: String
         public let display_name: String?
         public let expires_at: String
+        public let team_id: String?
+        public let icon: Data?
+
+        private enum CodingKeys: String, CodingKey {
+            case bundle_id, display_name, expires_at, team_id
+        }
     }
 
     public static func signedInfo(_ url: URL, udid: String, now: Date = Date()) throws -> SignedInfo {
@@ -48,8 +69,12 @@ public enum IPAInspection {
         }) == true else {
             throw ProfileError.device
         }
+        let entitlements = values["Entitlements"] as? [String: Any]
+        let team = (values["TeamIdentifier"] as? [String])?.first
+            ?? entitlements?["com.apple.developer.team-identifier"] as? String
         return SignedInfo(bundle_id: bundle, display_name: result.preview.display_name,
-                          expires_at: ISO8601DateFormatter().string(from: expiry))
+                          expires_at: ISO8601DateFormatter().string(from: expiry), team_id: team,
+                          icon: result.preview.icon)
     }
 
     static func verifiedProfile(_ data: Data) throws -> [String: Any] {
@@ -82,10 +107,13 @@ public enum IPAInspection {
         return content as Data
     }
 
-    private static func inspect(_ url: URL) throws -> (preview: IPAPreview, app: String) {
+    private static func inspect(
+        _ url: URL, progress: (InspectionStep) -> Void = { _ in }
+    ) throws -> (preview: IPAPreview, app: String) {
         var app: String?
         var plist: Data?
         var entries: [String: Int64] = [:]
+        progress(.scanningFiles(0))
         try visitFiles(in: url) { path, reader in
             guard entries.updateValue(reader.size, forKey: path) == nil else {
                 throw InspectionError.invalidArchive
@@ -95,8 +123,10 @@ public enum IPAInspection {
                 app = "Payload/\(name)/"
                 plist = try reader.readFile(upTo: 4 * 1_024 * 1_024)
             }
+            if entries.count.isMultiple(of: 256) { progress(.scanningFiles(entries.count)) }
         }
         guard let app, let plist else { throw InspectionError.missingApp }
+        progress(.readingAppInfo)
         guard let info = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any] else {
             throw InspectionError.invalidPlist
         }
@@ -107,15 +137,19 @@ public enum IPAInspection {
         var encrypted: Bool?
         var icons: [String: Data] = [:]
         if executable.flatMap({ entries[$0] }) != nil || !iconNames.isEmpty {
+            progress(.locatingExecutableAndIcons)
             let requestedIcons = Set(iconNames)
             try visitFiles(in: url) { path, reader in
                 if path == executable {
+                    progress(.checkingEncryption)
                     encrypted = try MachOEncryption.isEncrypted(in: reader)
                 } else if requestedIcons.contains(path) {
+                    progress(.readingIcon)
                     icons[path] = try? reader.readFile(upTo: iconSizeLimit)
                 }
             }
         }
+        progress(.preparingPreview)
         let displayName = info["CFBundleDisplayName"] as? String
         let preview = IPAPreview(
             display_name: displayName.flatMap { $0.isEmpty ? nil : $0 } ?? info["CFBundleName"] as? String,
@@ -173,12 +207,16 @@ public enum IPAInspection {
 
     // Callers pass a private, newly-created directory. Links are added after
     // regular files, so archive paths can never traverse a link during extraction.
-    static func extractApp(from url: URL, to directory: URL) throws -> URL {
+    static func extractApp(from url: URL, to directory: URL,
+                           progress: (ExtractionStep) -> Void = { _ in }) throws -> URL {
+        progress(.scanningArchive)
         var appNames = Set<String>()
+        var totalEntries = 0
         try visitEntries(in: url) { _, _, path in
             let parts = try archivePath(path)
             if parts.count >= 3, parts[0] == "Payload", parts[1].hasSuffix(".app") {
                 appNames.insert(parts[1])
+                totalEntries += 1
             }
         }
         guard appNames.count == 1, let appName = appNames.first else {
@@ -189,9 +227,21 @@ public enum IPAInspection {
             .appendingPathComponent(appName, isDirectory: true)
         var links: [(url: URL, path: [String], target: String)] = []
         var paths = Set<String>()
+        var extractedEntries = 0
+        var lastReportedPercent = -1
         try visitEntries(in: url) { archive, entry, path in
             let parts = try archivePath(path)
             guard parts.starts(with: ["Payload", appName]) else { return }
+            if parts.count > 2 {
+                // Each previous entry has finished when we reach the next one.
+                let completed = min(extractedEntries, totalEntries)
+                let percent = Int(100 * Double(completed) / Double(totalEntries))
+                if percent != lastReportedPercent {
+                    progress(.extractingEntries(completed: completed, total: totalEntries))
+                    lastReportedPercent = percent
+                }
+                extractedEntries += 1
+            }
             let target = parts.dropFirst(2).reduce(bundle) { $0.appendingPathComponent($1) }
             guard paths.insert(target.path).inserted, archive_entry_hardlink(entry) == nil else {
                 throw InspectionError.unsafePath
@@ -220,6 +270,7 @@ public enum IPAInspection {
             defer { close(fd) }
             guard archive_read_data_into_fd(archive, fd) == 0 else { throw InspectionError.invalidArchive }
         }
+        progress(.validatingFiles)
         var linkTargets: [[String]: String] = [:]
         for link in links {
             guard linkTargets.updateValue(link.target, forKey: normalizedPath(link.path)) == nil else {

@@ -1,6 +1,26 @@
 import Foundation
 
 public struct AppleAccount {
+    public struct SavedAccount: Codable, Equatable, Identifiable, Sendable {
+        public var id: String { email.lowercased() }
+        public var hasTeamDetails: Bool { teamKind != nil }
+        public let email: String
+        public let teamID: String?
+        public let teamKind: TeamKind?
+        public let registeredDevices: [DeviceUsage]?
+    }
+
+    public enum TeamKind: String, Codable, Sendable {
+        case personal, developer, unknown
+    }
+
+    public struct DeviceUsage: Codable, Equatable, Identifiable, Sendable {
+        public var id: String { family ?? "" }
+        public let family: String?
+        public let count: Int
+        public let limit: Int?
+    }
+
     private static let pendingPath = "session/pending.json"
     private static let activePath = "session/active.json"
     private static let accountsPath = "session/accounts"
@@ -36,16 +56,67 @@ public struct AppleAccount {
         if let email = (try? vault.json(Self.activePath))?["email"] as? String,
            vault.contains(Self.accountPath(email)) { return email }
         let accounts = knownAccounts()
-        guard accounts.count == 1, let email = accounts.first?["email"] as? String else { return nil }
-        try vault.writeJSON(["email": email], to: Self.activePath)
+        guard let email = accounts.first?["email"] as? String else { return nil }
+        try select(email: email)
         return email
     }
 
-    public func logout() {
-        vault.removeAll()
+    public func select(email: String) throws {
+        let path = Self.accountPath(email)
+        guard let stored = try vault.json(path), let email = stored["email"] as? String else {
+            throw EngineFailure("[E_AUTH_REQUIRED] Tài khoản này chưa đăng nhập trong MacLoadly.")
+        }
+        try vault.writeJSON(["email": email], to: Self.activePath)
     }
 
-    public func login(email: String, password: String, code: String? = nil) async throws -> [String: Any] {
+    public func logout() throws {
+        guard let email = try activeEmail() else { return }
+        if knownAccounts().count == 1 {
+            vault.removeAll()
+            return
+        }
+        vault.remove(Self.accountPath(email))
+        let folder = "signing/\(EngineVault.accountSlug(email))"
+        for path in vault.files(under: folder) { vault.remove(path) }
+        vault.remove(Self.pendingPath)
+        vault.remove(Self.activePath)
+        _ = try activeEmail()
+    }
+
+    public func savedAccounts() -> [SavedAccount] {
+        knownAccounts().compactMap { state in
+            guard let email = state["email"] as? String else { return nil }
+            let details = (state["team_details"] as? [String: Any]).flatMap { details in
+                (try? JSONSerialization.data(withJSONObject: details)).flatMap {
+                    try? JSONDecoder().decode(SavedAccount.self, from: $0)
+                }
+            }
+            let teamID = state["team_id"] as? String
+            let matches = details?.teamID == teamID
+            return SavedAccount(email: email, teamID: teamID, teamKind: matches ? details?.teamKind : nil,
+                                registeredDevices: matches ? details?.registeredDevices : nil)
+        }
+    }
+
+    public func refreshSavedAccounts(onlyMissing: Bool = false) async throws {
+        for saved in savedAccounts() where !onlyMissing || !saved.hasTeamDetails {
+            let email = saved.email
+            guard var state = try vault.json(Self.accountPath(email)) else { continue }
+            var details = SavedAccount(email: email, teamID: saved.teamID, teamKind: saved.teamKind,
+                                       registeredDevices: nil)
+            if let team = try? await signingTeam(email: email), let id = team["teamId"] as? String {
+                let kind = Self.teamKind(team)
+                let reply = try? await request("ios/listDevices.action", team: id, email: email)
+                let usage = (reply?["devices"] as? [[String: Any]]).flatMap { Self.deviceUsage($0, kind: kind) }
+                details = SavedAccount(email: email, teamID: id, teamKind: kind, registeredDevices: usage)
+                state["team_id"] = id
+            }
+            state["team_details"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(details))
+            try vault.writeJSON(state, to: Self.accountPath(email))
+        }
+    }
+
+    public func login(email: String, password: String, code: String? = nil, phoneID: UInt32? = nil) async throws -> [String: Any] {
         let email = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard email.contains("@"), !password.isEmpty, password.unicodeScalars.count <= 8192 else {
             throw EngineFailure("Email hoặc mật khẩu chưa hợp lệ.")
@@ -53,9 +124,9 @@ public struct AppleAccount {
         if let code, !code.isEmpty {
             let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
             let pending = try loadPending()
-            let checked = try await verification(.checkCode, pending: pending, email: email, code: code)
+            let checked = try await verification(.checkCode, pending: pending, email: email, phoneID: phoneID, code: code)
             let headers = checked.needsVerification == true ? try await headers().fields : nil
-            _ = try await verification(.verifyCode, pending: pending, email: email, code: code, headers: headers)
+            _ = try await verification(.verifyCode, pending: pending, email: email, phoneID: phoneID, code: code, headers: headers)
             return try await signIn(email: email, password: password, verified: true)
         }
         vault.remove(Self.pendingPath)
@@ -70,8 +141,22 @@ public struct AppleAccount {
         return try Self.loginResponse(reply)
     }
 
-    public func certificates(selection: [String: String]? = nil) async throws -> [String: Any] {
-        guard let email = try activeEmail(), let team = try await firstTeam(email: email) else {
+    public func certificates(selection: [String: String]? = nil, forceReload: Bool = false) async throws -> [String: Any] {
+        guard let email = try activeEmail() else {
+            throw EngineFailure("[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển.")
+        }
+        let cachePath = Self.certificateListPath(email)
+        let savedTeam = try vault.json(Self.accountPath(email))?["team_id"] as? String
+        if selection == nil, !forceReload, var cached = try? vault.json(cachePath),
+           (cached["email"] as? String)?.caseInsensitiveCompare(email) == .orderedSame,
+           let cachedTeam = cached["team"] as? String, savedTeam == nil || cachedTeam == savedTeam,
+           cached["certificates"] is [[String: Any]] {
+            cached["email"] = email
+            return cached
+        }
+        // A failed revoke response can leave the result unknown until the next live listing.
+        if selection != nil { vault.remove(cachePath) }
+        guard let team = try await firstTeam(email: email) else {
             throw EngineFailure("[E_CERT_TEAM] Không tìm thấy tài khoản hoặc team phát triển.")
         }
         let records = try await listCertificates(team: team, email: email)
@@ -87,16 +172,33 @@ public struct AppleAccount {
         }
         var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(result)) as? [String: Any] ?? [:]
         value.removeValue(forKey: "revokeSerial")
+        try rememberTeam(team, email: email)
+        try vault.writeJSON(value, to: cachePath)
         return value
     }
 
     func firstTeam(email: String) async throws -> String? {
+        try await signingTeam(email: email)?["teamId"] as? String
+    }
+
+    func signingTeam(email: String, expectedTeam: String? = nil) async throws -> [String: Any]? {
         let result = try await request("listTeams.action", email: email)
-        return (result["teams"] as? [[String: Any]])?.first?["teamId"] as? String
+        let teams = (result["teams"] as? [[String: Any]] ?? []).filter {
+            ($0["teamId"] as? String)?.isEmpty == false
+        }
+        if let expectedTeam {
+            return teams.first { $0["teamId"] as? String == expectedTeam }
+        }
+        let saved = try vault.json(Self.accountPath(email))?["team_id"] as? String
+        return teams.first { $0["teamId"] as? String == saved } ?? teams.first
     }
 
     func accountForTeam(_ team: String) -> String? {
         knownAccounts().first { $0["team_id"] as? String == team }?["email"] as? String
+    }
+
+    func email(forSigningAccount slug: String) -> String? {
+        savedAccounts().first { EngineVault.accountSlug($0.email) == slug }?.email
     }
 
     func rememberTeam(_ team: String, email: String) throws {
@@ -111,13 +213,33 @@ public struct AppleAccount {
         return result["certificates"] as? [[String: Any]] ?? []
     }
 
+    func invalidateCertificateList(email: String) {
+        vault.remove(Self.certificateListPath(email))
+    }
+
+    private static func certificateListPath(_ email: String) -> String {
+        "signing/\(EngineVault.accountSlug(email))/certificate-list.json"
+    }
+
+    public func validateStoredSession() throws {
+        guard let email = try activeEmail() else {
+            throw EngineFailure("Chưa đăng nhập Apple trong MacLoadly.")
+        }
+        _ = try developerCredentials(email: email)
+    }
+
+    private func developerCredentials(email: String) throws -> (adsid: String, token: String) {
+        guard let account = try vault.json(Self.accountPath(email)), let adsid = Self.identifier(account["adsid"]), !adsid.isEmpty,
+              let token = account["auth_token"] as? String, !token.isEmpty else {
+            throw EngineFailure("[E_AUTH_REQUIRED] Phiên Apple thiếu thông tin xác thực. Đăng nhập lại trong MacLoadly.")
+        }
+        return (adsid, token)
+    }
+
     func request(_ action: String, team: String? = nil, parameters: [String: Any]? = nil,
                  email: String) async throws -> [String: Any] {
-        guard let account = try vault.json(Self.accountPath(email)), let adsid = Self.identifier(account["adsid"]),
-              let token = account["auth_token"] as? String, !token.isEmpty else {
-            throw EngineFailure("[E_AUTH_REQUIRED] Phiên Apple chưa có hoặc đã hết hiệu lực. Đăng nhập lại trong MacLoadly.")
-        }
-        let result = try await developer(.init(endpoint: action, teamID: team, adsid: adsid, token: token,
+        let credentials = try developerCredentials(email: email)
+        let result = try await developer(.init(endpoint: action, teamID: team, adsid: credentials.adsid, token: credentials.token,
                                                headers: headers().fields, parameters: parameters.map(Self.plist)))
         if result.status >= 400 {
             throw EngineFailure("[E_HTTP_\(result.status)] Dịch vụ trả lỗi HTTP \(result.status).")
@@ -155,7 +277,9 @@ public struct AppleAccount {
               let adsid = Self.identifier(session["adsid"]) else { throw Self.invalidSession }
         let path = Self.accountPath(email)
         var stored: [String: Any] = ["email": email, "adsid": adsid, "auth_token": authToken]
-        stored["team_id"] = (try? vault.json(path))?["team_id"]
+        let previous = try? vault.json(path)
+        stored["team_id"] = previous?["team_id"]
+        stored["team_details"] = previous?["team_details"]
         stored["GsIdmsToken"] = session["GsIdmsToken"] as? String
         stored["auth_token_expiry"] = details["expiry"] as? NSNumber
         try vault.writeJSON(stored, to: path)
@@ -208,6 +332,42 @@ public struct AppleAccount {
     private func knownAccounts() -> [[String: Any]] {
         vault.files(under: Self.accountsPath).filter { $0.hasSuffix(".json") }
             .compactMap { try? vault.json($0) }.filter { $0["email"] is String }
+            .sorted { ($0["email"] as? String ?? "").lowercased() < ($1["email"] as? String ?? "").lowercased() }
+    }
+
+    static func teamKind(_ team: [String: Any]) -> TeamKind {
+        let memberships = team["memberships"] as? [[String: Any]] ?? []
+        let names = memberships.compactMap { ($0["name"] as? String)?.lowercased() }
+        if names.contains(where: { $0.contains("developer program") && !$0.contains("free") }) {
+            return .developer
+        }
+        if memberships.count == 1, names.contains(where: { $0.contains("free provisioning") }) {
+            return .personal
+        }
+        if team["type"] as? String == "Company/Organization" { return .developer }
+        let member = team["currentTeamMember"] as? [String: Any]
+        if memberships.isEmpty, member?["roles"] as? [String] == ["XCODE_FREE_USER"] { return .personal }
+        return .unknown
+    }
+
+    static func deviceUsage(_ devices: [[String: Any]], kind: TeamKind) -> [DeviceUsage]? {
+        var families: [String: String] = [:]
+        for device in devices {
+            guard let id = (device["deviceNumber"] as? String).map(RenewalPolicy.deviceKey), !id.isEmpty else { return nil }
+            if kind == .personal, (device["status"] as? String)?.lowercased() == "expired" { continue }
+            let family = (device["deviceClass"] as? String)?.lowercased() ?? ""
+            if families[id] == nil || !family.isEmpty { families[id] = family }
+        }
+        switch kind {
+        case .personal:
+            return [DeviceUsage(family: nil, count: families.count, limit: 3)]
+        case .developer where !families.values.contains(""):
+            return ["iPhone", "iPad"].map { family in
+                DeviceUsage(family: family, count: families.values.filter { $0 == family.lowercased() }.count, limit: 100)
+            }
+        default:
+            return [DeviceUsage(family: nil, count: families.count, limit: nil)]
+        }
     }
 
     private static func accountPath(_ email: String) -> String {

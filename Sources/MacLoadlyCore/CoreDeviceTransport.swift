@@ -13,19 +13,43 @@ public struct CoreDevice: Codable, Sendable {
 }
 
 public struct CoreDeviceTransport: Sendable {
+    public enum InstallStep: Equatable, Sendable {
+        case preparingDevice
+        case extractingApp(IPAInspection.ExtractionStep)
+        case installingApp
+        case connectedToDevice
+        case enablingDeveloperServices
+        case waitingForDevice
+        case checkingResult
+        case cleaningUp
+
+        init?(outputLine: String) {
+            let line = outputLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasSuffix("Acquired tunnel connection to device.") {
+                self = .connectedToDevice
+            } else if line.hasSuffix("Enabling developer disk image services.") {
+                self = .enablingDeveloperServices
+            } else if line.hasSuffix("Acquired usage assertion.") {
+                self = .waitingForDevice
+            } else {
+                return nil
+            }
+        }
+    }
+
     private static let connectFeature = "com.apple.coredevice.feature.connectdevice"
     private static let installFeature = "com.apple.coredevice.feature.installapp"
 
-    private let command: @Sendable ([String], TimeInterval) throws -> Data
+    private let command: @Sendable ([String], TimeInterval, ((InstallStep) -> Void)?) throws -> Data
 
     public init() {
-        command = { arguments, timeout in
-            try Self.runDevicectl(arguments, timeout: timeout)
+        command = { arguments, timeout, progress in
+            try Self.runDevicectl(arguments, timeout: timeout, progress: progress)
         }
     }
 
     init(command: @escaping @Sendable ([String], TimeInterval) throws -> Data) {
-        self.command = command
+        self.command = { arguments, timeout, _ in try command(arguments, timeout) }
     }
 
     public func scan() async -> [CoreDevice] {
@@ -79,14 +103,18 @@ public struct CoreDeviceTransport: Sendable {
         return result.apps.contains { $0.bundleIdentifier == bundleID }
     }
 
-    public func install(ipa: URL, identifier: String, udid: String) throws {
+    public func install(ipa: URL, identifier: String, udid: String,
+                        progress: ((InstallStep) -> Void)? = nil) throws {
+        progress?(.preparingDevice)
         let device = try prepare(identifier: identifier, udid: udid)
         let folder = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let app = try IPAInspection.extractApp(from: ipa, to: folder)
+        let app = try IPAInspection.extractApp(from: ipa, to: folder) { progress?(.extractingApp($0)) }
+        progress?(.installingApp)
         let _: Report<EmptyResult> = try response(
-            ["device", "install", "app", "--device", device.identifier, app.path], timeout: 180
+            ["device", "install", "app", "--device", device.identifier, app.path], timeout: 180, progress: progress
         )
+        progress?(.cleaningUp)
     }
 
     private func details(_ identifier: String, timeout: TimeInterval) throws -> DeviceReport {
@@ -99,8 +127,10 @@ public struct CoreDeviceTransport: Sendable {
         return value
     }
 
-    private func response<T: Decodable>(_ arguments: [String], timeout: TimeInterval) throws -> Report<T> {
-        let data = try command(arguments, timeout)
+    private func response<T: Decodable>(_ arguments: [String], timeout: TimeInterval,
+                                        progress: ((InstallStep) -> Void)? = nil) throws -> Report<T> {
+        let data = try command(arguments, timeout, progress)
+        progress?(.checkingResult)
         guard let report = try? JSONDecoder().decode(Report<T>.self, from: data),
               report.info.outcome == "success" else {
             throw TransportError.command
@@ -108,7 +138,36 @@ public struct CoreDeviceTransport: Sendable {
         return report
     }
 
-    private static func runDevicectl(_ arguments: [String], timeout: TimeInterval) throws -> Data {
+    private struct InstallOutput {
+        let reader: FileHandle
+        let writer: FileHandle
+        let progress: (InstallStep) -> Void
+        private var lines = CommandOutputLines()
+
+        init?(folder: URL, progress: ((InstallStep) -> Void)?) {
+            guard let progress else { return nil }
+            let file = folder.appendingPathComponent("install-output.log")
+            guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+                  let reader = try? FileHandle(forReadingFrom: file),
+                  let writer = try? FileHandle(forWritingTo: file) else { return nil }
+            self.reader = reader
+            self.writer = writer
+            self.progress = progress
+        }
+
+        mutating func reportAvailable() {
+            guard let bytes = try? reader.read(upToCount: 16 * 1024), !bytes.isEmpty else { return }
+            let report = progress
+            lines.consume(bytes) { line in
+                if let step = InstallStep(outputLine: line) {
+                    report(step)
+                }
+            }
+        }
+    }
+
+    private static func runDevicectl(_ arguments: [String], timeout: TimeInterval,
+                                     progress: ((InstallStep) -> Void)?) throws -> Data {
         let folder = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
         let selection = folder.appendingPathComponent("xcode-select.txt")
@@ -125,11 +184,12 @@ public struct CoreDeviceTransport: Sendable {
             throw TransportError.xcodeUnavailable
         }
         let output = folder.appendingPathComponent("result.json")
+        let installOutput = InstallOutput(folder: folder, progress: progress)
         do {
             try run(
                 "/usr/bin/xcrun",
                 ["devicectl"] + arguments + ["--timeout", String(Int(timeout)), "--json-output", output.path],
-                timeout: timeout + 5
+                timeout: timeout + 5, output: installOutput?.writer ?? .nullDevice, installOutput: installOutput
             )
             return try Data(contentsOf: output)
         } catch {
@@ -138,7 +198,8 @@ public struct CoreDeviceTransport: Sendable {
     }
 
     private static func run(
-        _ executable: String, _ arguments: [String], timeout: TimeInterval, output: FileHandle = .nullDevice
+        _ executable: String, _ arguments: [String], timeout: TimeInterval, output: FileHandle = .nullDevice,
+        installOutput: InstallOutput? = nil
     ) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -146,11 +207,23 @@ public struct CoreDeviceTransport: Sendable {
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        process.standardError = installOutput?.writer ?? .nullDevice
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         try process.run()
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
+        let deadline = DispatchTime.now() + timeout
+        let result: DispatchTimeoutResult
+        if var installOutput {
+            var wait: DispatchTimeoutResult
+            repeat {
+                wait = exited.wait(timeout: min(deadline, .now() + .milliseconds(150)))
+                installOutput.reportAvailable()
+            } while wait == .timedOut && DispatchTime.now() < deadline
+            result = wait
+        } else {
+            result = exited.wait(timeout: deadline)
+        }
+        if result == .timedOut {
             if process.isRunning { process.terminate() }
             if exited.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)

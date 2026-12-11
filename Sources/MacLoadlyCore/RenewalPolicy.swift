@@ -5,11 +5,10 @@ public enum RenewalPolicy {
         let udid: String
         let enabled: Bool?
         let retry_after: String?
-        let last_success: String?
         let expires_at: String?
     }
 
-    private static let interval: TimeInterval = 24 * 60 * 60
+    private static let automaticRenewalWindow: TimeInterval = 72 * 60 * 60
 
     public static func isEligible(
         _ record: Record, connected: [String], force: Bool, now: Date = Date()
@@ -18,10 +17,8 @@ public enum RenewalPolicy {
         guard connected.contains(where: { deviceKey($0) == deviceKey(record.udid) }) else { return false }
         if force { return true }
         if let retry = try date(record.retry_after), now < retry { return false }
-        let lastSuccess = try date(record.last_success)
-        let expiry = try date(record.expires_at)
-        return (lastSuccess.map { now.timeIntervalSince($0) >= interval } ?? true)
-            || (expiry.map { $0.timeIntervalSince(now) <= interval } ?? true)
+        guard let expiry = try date(record.expires_at) else { return false }
+        return expiry.timeIntervalSince(now) < automaticRenewalWindow
     }
 
     public static func checkExpiration(old: String?, new: String?, now: Date = Date()) throws {
@@ -36,7 +33,7 @@ public enum RenewalPolicy {
         return Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(now.addingTimeInterval(seconds))
     }
 
-    private static func date(_ value: String?) throws -> Date? {
+    public static func date(_ value: String?) throws -> Date? {
         guard let value, !value.isEmpty else { return nil }
         var timestamp = value.replacingOccurrences(of: " ", with: "T")
         if timestamp.count == 10 { timestamp += "T00:00:00" }

@@ -10,7 +10,7 @@ Bộ ký mở khóa trong bộ nhớ và kiểm tra chứng chỉ, team, thời 
 
 ## Kết nối mạng
 
-Luồng đăng nhập và provisioning chỉ gọi các API Apple và anisette đã định tuyến. Các kết nối dùng TLS với chứng chỉ của macOS và các CA Apple cần thiết được đóng gói. App chặn chuyển hướng HTTP và ghi tên miền, phương thức cùng đường dẫn API trong audit log.
+Luồng đăng nhập và provisioning chỉ gọi các API Apple và anisette đã định tuyến. Các kết nối dùng TLS với chứng chỉ của macOS và các CA Apple cần thiết được đóng gói. App chặn chuyển hướng HTTP và ghi tên miền, phương thức cùng đường dẫn API trong audit log. Với bước lấy số tin cậy và gửi SMS, nhật ký còn ghi thời điểm, số lượt gửi mà URLSession quan sát được và mã phản hồi HTTP.
 
 Anisette tại `mac-ani.jkcoxson.com` nhận định danh máy và dữ liệu provisioning anisette. Email, mật khẩu, mã xác thực và token dành cho Apple đi qua các API Apple. App áp dụng thời hạn và khoảng chờ gửi lại mã SMS trong luồng 2FA. Phiên đăng nhập, cấp chứng chỉ và gia hạn với tài khoản Apple thật cần được kiểm tra khi chạy trên thiết bị đích.
 

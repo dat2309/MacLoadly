@@ -60,8 +60,9 @@ public enum CertificateReview {
         if SecCertificateCopyCommonName(certificate, &commonName) != errSecSuccess { commonName = nil }
         let machine = item["machineName"] as? String
         let name = machine.flatMap { $0.isEmpty ? nil : $0 } ?? (commonName as String?) ?? "Apple Development"
+        let displayName = name.caseInsensitiveCompare("EmLoad") == .orderedSame ? AppleProvisioning.machineName : name
         let fingerprint = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-        return Row(serial: serial, name: name, expires: ISO8601DateFormatter().string(from: expiry), fingerprint: fingerprint)
+        return Row(serial: serial, name: displayName, expires: ISO8601DateFormatter().string(from: expiry), fingerprint: fingerprint)
     }
 
     static func certificateData(_ item: [String: Any]) -> Data? {

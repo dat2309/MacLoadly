@@ -36,14 +36,14 @@ enum SigningKey {
         return a as Data == b as Data
     }
 
-    static func newRequest() throws -> (request: String, key: SecKey, pem: Data) {
+    static func newRequest(commonName: String) throws -> (request: String, key: SecKey, pem: Data) {
         let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048,
                           kSecAttrIsPermanent: false] as CFDictionary
         guard let key = SecKeyCreateRandomKey(attributes, nil), let publicKey = SecKeyCopyPublicKey(key),
               let privateData = SecKeyCopyExternalRepresentation(key, nil),
               let publicData = SecKeyCopyExternalRepresentation(publicKey, nil) else { throw requestError }
         let name = DER.wrap(0x30, DER.wrap(0x31, DER.wrap(0x30, Data([0x06, 0x03, 0x55, 0x04, 0x03])
-            + DER.wrap(0x0c, Data("EmLoad".utf8)))))
+            + DER.wrap(0x0c, Data(commonName.utf8)))))
         let subjectKey = DER.wrap(0x30, DER.wrap(0x30, rsaOID + Data([0x05, 0x00]))
             + DER.wrap(0x03, Data([0]) + (publicData as Data)))
         let body = DER.wrap(0x30, Data([0x02, 0x01, 0x00]) + name + subjectKey + Data([0xa0, 0x00]))
