@@ -149,6 +149,7 @@ enum Backend {
     @Published var selectedPhone = ""
     @Published private(set) var selectedIPA: URL?
     @Published private(set) var ipaPreview: IPAPreview?
+    @Published private(set) var isReadingIPA = false
 
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
     @Published private(set) var updatingLoginItem = false
@@ -166,6 +167,8 @@ enum Backend {
     let wifi = WifiBrowser()
     private var discoveryRefresh: Task<Void, Never>?
     private var backgroundWork: Task<Void, Never>?
+    private var ipaPreviewTask: Task<Void, Never>?
+    private var isChoosingFile = false
 
     var isLoadingInitialAccount: Bool {
         library == nil && (error == nil || loadingAccountIDs != nil)
@@ -440,15 +443,28 @@ enum Backend {
     }
 
     func addIPA() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        loadIPAPreview(url)
+        chooseLocalFile(.ipa) { [weak self] url in
+            self?.loadIPAPreview(url)
+        }
+    }
+
+    fileprivate func chooseLocalFile(_ kind: LocalFilePicker.Kind, onSelection: @escaping (URL) -> Void) {
+        guard !isChoosingFile else { return }
+        isChoosingFile = true
+        Task {
+            defer { isChoosingFile = false }
+            do {
+                if let url = try await LocalFilePicker.select(kind) { onSelection(url) }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     func clearIPASelection() {
+        ipaPreviewTask?.cancel()
+        ipaPreviewTask = nil
+        isReadingIPA = false
         selectedIPA = nil
         ipaPreview = nil
         if message == Self.ipaPreviewReadyMessage {
@@ -458,20 +474,27 @@ enum Backend {
 
     private func loadIPAPreview(_ url: URL) {
         clearIPASelection()
-        Task {
-            guard await beginInteractiveWork() else { return }
-            error = nil
-            message = "Đang đọc thông tin IPA…"
-            defer { busy = false }
+        error = nil
+        isReadingIPA = true
+        let reader = Task.detached(priority: .utility) {
+            try IPAInspection.preview(url)
+        }
+        ipaPreviewTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                await reader.result
+            } onCancel: {
+                reader.cancel()
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.ipaPreviewTask = nil
+            self.isReadingIPA = false
             do {
-                ipaPreview = try await Task.detached(priority: .utility) {
-                    try IPAInspection.preview(url)
-                }.value
-                selectedIPA = url
-                message = Self.ipaPreviewReadyMessage
+                self.ipaPreview = try result.get()
+                self.selectedIPA = url
+                self.message = Self.ipaPreviewReadyMessage
             } catch {
                 self.error = error.localizedDescription
-                message = "Không đọc được IPA đã chọn."
+                self.message = "Không đọc được IPA đã chọn."
             }
         }
     }
@@ -1317,7 +1340,7 @@ struct ContentView: View {
             HStack {
                 Label("Gói IPA", systemImage: "shippingbox").font(.headline)
                 Spacer()
-                if model.ipaPreview != nil {
+                if model.ipaPreview != nil || model.isReadingIPA {
                     Button("Đổi IPA…", action: model.addIPA).disabled(model.busy)
                 }
             }
@@ -1359,6 +1382,13 @@ struct ContentView: View {
                     VStack(alignment: .trailing, spacing: 8) { ipaActions(preview) }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
+            } else if model.isReadingIPA {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Đang đọc thông tin IPA…")
+                    Spacer()
+                    Button("Bỏ chọn", action: model.clearIPASelection)
+                }
             } else {
                 HStack {
                     Text("Chọn file IPA từ Mac để xem thông tin và cài lên iPhone.")
@@ -1555,15 +1585,77 @@ struct ContentView: View {
     }
 
     private func chooseIdentity() {
-        let picker = NSOpenPanel()
-        picker.allowedContentTypes = [UTType(filenameExtension: "p12") ?? .data]
-        if picker.runModal() == .OK, let url = picker.url {
+        model.chooseLocalFile(.p12) { url in
             identityURL = url
             identityPassword = ""
             identitySheet = true
         }
     }
 
+}
+
+private enum LocalFilePicker {
+    enum Kind: String, Sendable { case ipa, p12 }
+
+    static let argument = "--select-local-file"
+
+    static func select(_ kind: Kind, cancelForSmokeTest: Bool = false) async throws -> URL? {
+        guard let executable = Bundle.main.executableURL else { throw pickerError }
+        return try await Task.detached(priority: .userInitiated) {
+            let output = Pipe()
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = [argument, kind.rawValue] + (cancelForSmokeTest ? ["--cancel-for-smoke-test"] : [])
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            do {
+                try process.run()
+                let result = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else { throw pickerError }
+                return result.isEmpty ? nil : try JSONDecoder().decode(URL.self, from: result)
+            } catch {
+                throw pickerError
+            }
+        }.value
+    }
+
+    @MainActor static func run(_ kind: Kind, cancelForSmokeTest: Bool) -> Never {
+        let parent = getppid()
+        guard parent > 1 else { exit(1) }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let monitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            if getppid() != parent { exit(0) }
+        }
+        RunLoop.main.add(monitor, forMode: .common)
+        Task { @MainActor in
+            let panel = NSOpenPanel()
+            panel.isRestorable = false
+            panel.allowedContentTypes = [UTType(filenameExtension: kind.rawValue) ?? .data]
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.begin { response in
+                guard response == .OK else { exit(0) }
+                guard let url = panel.url, let data = try? JSONEncoder().encode(url) else { exit(1) }
+                do {
+                    try FileHandle.standardOutput.write(contentsOf: data)
+                    exit(0)
+                } catch {
+                    exit(1)
+                }
+            }
+            app.activate(ignoringOtherApps: true)
+            if cancelForSmokeTest {
+                try? await Task.sleep(for: .milliseconds(500))
+                panel.cancel(nil)
+            }
+        }
+        app.run()
+        exit(1)
+    }
+
+    private static var pickerError: BackendError { .message("Không mở được hộp chọn file.") }
 }
 
 private struct IPAIcon: View, Equatable {
@@ -1988,7 +2080,31 @@ struct LoginView: View {
     }
 }
 
-@main struct MacLoadlyApp: App {
+@main private enum MacLoadlyEntryPoint {
+    @MainActor static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.dropFirst().first == LocalFilePicker.argument {
+            guard arguments.count >= 3, let kind = LocalFilePicker.Kind(rawValue: arguments[2]) else { exit(1) }
+            LocalFilePicker.run(kind, cancelForSmokeTest: arguments.contains("--cancel-for-smoke-test"))
+        }
+        if arguments.contains("--file-picker-smoke-test") {
+            Task {
+                do {
+                    guard try await LocalFilePicker.select(.ipa, cancelForSmokeTest: true) == nil else { exit(1) }
+                    print("File picker cancellation and helper exit passed")
+                    exit(0)
+                } catch {
+                    print(error.localizedDescription)
+                    exit(1)
+                }
+            }
+            dispatchMain()
+        }
+        MacLoadlyApp.main()
+    }
+}
+
+struct MacLoadlyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @Environment(\.openWindow) private var openWindow
     init() {
@@ -2034,6 +2150,9 @@ struct LoginView: View {
                 .disabled(Backend.isSmokeTest)
                 .onAppear {
                     delegate.openMainWindow = { [openWindow] in openWindow(id: "main") }
+                }
+                .onDisappear {
+                    if delegate.model.isReadingIPA { delegate.model.clearIPASelection() }
                 }
         }
     }

@@ -35,7 +35,10 @@ public enum IPAInspection {
     }
 
     public static func preview(_ url: URL, progress: (InspectionStep) -> Void = { _ in }) throws -> IPAPreview {
-        try inspect(url, progress: progress).preview
+        try Task.checkCancellation()
+        let result = try inspect(url, progress: progress).preview
+        try Task.checkCancellation()
+        return result
     }
 
     public struct SignedInfo: Encodable {
@@ -189,6 +192,7 @@ public enum IPAInspection {
 
         var entry: OpaquePointer?
         while true {
+            try Task.checkCancellation()
             let status = archive_read_next_header(archive, &entry)
             if status == 1 { return } // ARCHIVE_EOF
             guard status == 0, let entry else { throw InspectionError.invalidArchive }
@@ -442,7 +446,8 @@ private final class ArchiveEntryReader {
     private func readExactly(_ bytes: UnsafeMutableRawPointer, count: Int) throws {
         var remaining = count
         while remaining > 0 {
-            let amount = archive_read_data(archive, bytes.advanced(by: count - remaining), remaining)
+            try Task.checkCancellation()
+            let amount = archive_read_data(archive, bytes.advanced(by: count - remaining), min(remaining, 64 * 1_024))
             guard amount > 0 else { throw InspectionError.invalidArchive }
             offset += Int64(amount)
             remaining -= amount
