@@ -14,6 +14,7 @@
 		A10000000000000000000007 /* MacLoadly.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* MacLoadly.icns */; };
 		A10000000000000000000008 /* security in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008 /* security */; };
 		A10000000000000000000009 /* MacLoadlyCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000000000000000000002 /* MacLoadlyCore */; };
+		A1000000000000000000000A /* MenuBarDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000B /* MenuBarDashboard.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -25,6 +26,7 @@
 		A20000000000000000000008 /* security */ = {isa = PBXFileReference; lastKnownFileType = folder; path = security; sourceTree = "<group>"; };
 		A20000000000000000000009 /* MacLoadly-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "MacLoadly-Info.plist"; path = "Config/MacLoadly-Info.plist"; sourceTree = "<group>"; };
 		A2000000000000000000000A /* MacLoadly.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacLoadly.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A2000000000000000000000B /* MenuBarDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarDashboard.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -54,6 +56,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* MacLoadly.swift */,
+				A2000000000000000000000B /* MenuBarDashboard.swift */,
 				A20000000000000000000004 /* NativeBackend.swift */,
 				A20000000000000000000005 /* WifiBrowser.swift */,
 				A20000000000000000000006 /* LibraryStore.swift */,
@@ -139,6 +142,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* MacLoadly.swift in Sources */,
+				A1000000000000000000000A /* MenuBarDashboard.swift in Sources */,
 				A10000000000000000000004 /* NativeBackend.swift in Sources */,
 				A10000000000000000000005 /* WifiBrowser.swift in Sources */,
 				A10000000000000000000006 /* LibraryStore.swift in Sources */,

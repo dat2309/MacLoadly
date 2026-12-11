@@ -2,6 +2,9 @@ import CoreFoundation
 import Foundation
 
 public struct SecondFactor {
+    public static let initialSMSResendDelay: TimeInterval = 30
+    public static let smsResendDelay: TimeInterval = 60
+
     public struct Phone: Codable, Sendable {
         public let id: UInt32
         public let label: String
@@ -66,7 +69,9 @@ public struct SecondFactor {
                 var pending = try active(command, now: now)
                 _ = try phone(command, pending: pending)
                 let date = now.timeIntervalSince1970
-                guard date - (pending.last_attempt ?? 0) >= 60 else { throw Failure.cooldown }
+                let resendTime = pending.last_attempt.map { $0 + Self.smsResendDelay }
+                    ?? (pending.created_at + Self.initialSMSResendDelay)
+                guard date >= resendTime else { throw Failure.cooldown }
                 pending.last_attempt = date
                 return Result(pending: pending)
             case .sendSMS:
@@ -140,7 +145,11 @@ public struct SecondFactor {
         guard let code = command.code, code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
             throw Failure.code
         }
-        let pending = try active(command, now: now)
+        var pending = try active(command, now: now)
+        if pending.method == "choose_sms" {
+            pending.phone_id = try phone(command, pending: pending).id
+            pending.method = "sms"
+        }
         guard ["sms", "trusteddevice", "verified"].contains(pending.method ?? "") else { throw Failure.state }
         return pending
     }
@@ -271,7 +280,7 @@ public struct SecondFactor {
             case .state: return "[E_2FA_STATE] Phiên này chưa ở bước xác thực đã chọn."
             case .code: return "Mã xác thực phải gồm 6 chữ số."
             case .phone: return "[E_2FA_PHONE] Chỉ được chọn một số tin cậy Apple đã trả về."
-            case .cooldown: return "[E_2FA_COOLDOWN] Chờ ít nhất 60 giây trước khi yêu cầu gửi lại SMS."
+            case .cooldown: return "[E_2FA_COOLDOWN] Chờ hết thời gian đếm ngược trước khi gửi lại mã SMS."
             case .unsupported: return "[E_2FA_UNSUPPORTED] Apple yêu cầu một bước xác minh khác mà MacLoadly chưa hỗ trợ."
             case .noPhones: return "[E_2FA_NO_PHONE] Không lấy được số điện thoại tin cậy từ Apple."
             case .phoneFormat: return "[E_2FA_PHONE_LIST] Apple không trả danh sách số tin cậy ở định dạng hỗ trợ."

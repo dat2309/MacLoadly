@@ -68,7 +68,9 @@ public enum AppleNetwork {
         }
 
         try audit("allowed", route: route, in: auditFile)
-        let delegate = try TrustDelegate(caBundle: caBundle, host: route.host)
+        let delegate = try TrustDelegate(caBundle: caBundle, host: route.host) { metrics in
+            recordSMSMetrics(metrics, route: route, in: auditFile)
+        }
         var wire = URLRequest(url: route.url, timeoutInterval: request.timeout)
         wire.httpMethod = route.method
         wire.httpBody = request.body
@@ -204,7 +206,19 @@ public enum AppleNetwork {
         }
     }
 
-    private static func audit(_ event: String, route: Route? = nil, in file: URL) throws {
+    private static func recordSMSMetrics(_ metrics: URLSessionTaskMetrics, route: Route, in file: URL) {
+        guard route.host == "gsa.apple.com", route.path == "/auth" || route.path == "/auth/verify/phone" else { return }
+        let requests = metrics.transactionMetrics.filter { $0.requestStartDate != nil }
+        let details: [String: Any] = [
+            "started_at": metrics.taskInterval.start.timeIntervalSince1970,
+            "requests_started": requests.count,
+            "requests_with_body": requests.filter { $0.countOfRequestBodyBytesSent > 0 }.count,
+            "http_statuses": requests.compactMap { ($0.response as? HTTPURLResponse)?.statusCode }
+        ]
+        try? audit("sms_http", route: route, in: file, details: details)
+    }
+
+    private static func audit(_ event: String, route: Route? = nil, in file: URL, details: [String: Any] = [:]) throws {
         let descriptor = open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw Failure(kind: .policy, message: "Không ghi được nhật ký kết nối.") }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -214,6 +228,7 @@ public enum AppleNetwork {
             entry["method"] = route.method
             entry["path"] = route.path
         }
+        entry.merge(details) { existing, _ in existing }
         let record = try JSONSerialization.data(withJSONObject: entry) + Data([0x0A])
         try handle.write(contentsOf: record)
         try handle.close()
@@ -258,6 +273,7 @@ private struct FoundationAnisetteSocket: AnisetteSocket {
 private final class TrustDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let host: String
     private let anchors: CFArray
+    private let recordMetrics: ((URLSessionTaskMetrics) -> Void)?
     private let lock = NSLock()
     private var failedTrust = false
 
@@ -267,8 +283,9 @@ private final class TrustDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
         return failedTrust
     }
 
-    init(caBundle: URL, host: String) throws {
+    init(caBundle: URL, host: String, recordMetrics: ((URLSessionTaskMetrics) -> Void)? = nil) throws {
         self.host = host
+        self.recordMetrics = recordMetrics
         var systemRoots: CFArray?
         guard SecTrustCopyAnchorCertificates(&systemRoots) == errSecSuccess,
               let anchors = systemRoots as? [SecCertificate], !anchors.isEmpty else {
@@ -319,5 +336,9 @@ private final class TrustDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        recordMetrics?(metrics)
     }
 }

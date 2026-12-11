@@ -1,7 +1,10 @@
 import Darwin
 import Foundation
+import MacLoadlyCore
 
-struct ManagedApp: Decodable, Identifiable, Sendable {
+struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
+    private static let iconPrefix = "data:image/png;base64,"
+
     var id: String
     var name: String?
     var bundle_id: String
@@ -11,6 +14,24 @@ struct ManagedApp: Decodable, Identifiable, Sendable {
     var expires_at: String?
     var last_success: String?
     var last_error: String?
+    var device_name: String? = nil
+    var team_id: String? = nil
+    var icon: String? = nil
+
+    static func decodeIcon(_ icon: String?) -> Data? {
+        guard let icon, icon.hasPrefix(Self.iconPrefix) else { return nil }
+        return Data(base64Encoded: String(icon.dropFirst(Self.iconPrefix.count)))
+    }
+
+    static func encodedIcon(_ data: Data?) -> String? {
+        data.map { iconPrefix + $0.base64EncodedString() }
+    }
+
+    static func knownDeviceName(_ name: String?) -> String? {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty, name != "iPhone / iPad" else { return nil }
+        return name
+    }
 }
 
 struct LibraryContents: Decodable, Sendable {
@@ -58,6 +79,24 @@ struct LibraryStore: Sendable {
             throw StoreError.invalidLibrary
         }
         return state
+    }
+
+    func rememberDeviceNames(_ names: [String: String], in state: inout [String: Any]) throws -> Bool {
+        guard !names.isEmpty, var apps = state["apps"] as? [[String: Any]] else { return false }
+        var changed = false
+        for index in apps.indices {
+            guard let udid = apps[index]["udid"] as? String,
+                  let name = names[RenewalPolicy.deviceKey(udid)],
+                  apps[index]["device_name"] as? String != name else { continue }
+            apps[index]["device_name"] = name
+            changed = true
+        }
+        guard changed else { return false }
+        var updated = state
+        updated["apps"] = apps
+        try saveLocked(updated)
+        state = updated
+        return true
     }
 
     @discardableResult

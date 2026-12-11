@@ -1,6 +1,14 @@
 import Foundation
 
 public final class NativeDeviceTransport {
+    public enum InstallProgress {
+        case openingInstallServices
+        case transferring(sentBytes: Int64, totalBytes: Int64)
+        case deviceInstall(DeviceInstallationStep, percent: Int?)
+        case cleaningStagedIPA
+        case coreDevice(CoreDeviceTransport.InstallStep)
+    }
+
     public struct Device: Sendable {
         public let udid: String
         public let name: String
@@ -124,19 +132,31 @@ public final class NativeDeviceTransport {
         return try InstallationProxy.contains(bundleID, on: lockdown.service("com.apple.mobile.installation_proxy"))
     }
 
-    public func install(_ ipa: URL, on device: Device) throws {
+    public func install(_ ipa: URL, on device: Device, progress: ((InstallProgress) -> Void)? = nil) throws {
         if let selected = device.core {
-            try core.install(ipa: ipa, identifier: selected.identifier, udid: device.udid)
+            let coreProgress: ((CoreDeviceTransport.InstallStep) -> Void)? = progress.map { report in
+                { step in report(.coreDevice(step)) }
+            }
+            try core.install(ipa: ipa, identifier: selected.identifier, udid: device.udid, progress: coreProgress)
             return
         }
         let session = try session(device)
         defer { withExtendedLifetime(session) {} }
+        progress?(.openingInstallServices)
         let proxy = try session.service("com.apple.mobile.installation_proxy")
         let afc = try AFC(session.service("com.apple.afc"))
         let remote = AFC.staging + "/" + UUID().uuidString.lowercased() + ".ipa"
         defer { afc.cleanup(remote) }
-        try afc.stage(ipa, at: remote)
-        try InstallationProxy.install(remote, on: proxy)
+        let transferProgress: ((Int64, Int64) -> Void)? = progress.map { report in
+            { sent, total in report(.transferring(sentBytes: sent, totalBytes: total)) }
+        }
+        try afc.stage(ipa, at: remote, progress: transferProgress)
+        progress?(.deviceInstall(.starting, percent: nil))
+        let deviceProgress: ((DeviceInstallationStep, Int?) -> Void)? = progress.map { report in
+            { step, percent in report(.deviceInstall(step, percent: percent)) }
+        }
+        try InstallationProxy.install(remote, on: proxy, progress: deviceProgress)
+        progress?(.cleaningStagedIPA)
     }
 
     public func retireProfile(_ profileID: String, on device: Device) {

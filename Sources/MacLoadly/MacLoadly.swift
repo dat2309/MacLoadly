@@ -1,55 +1,90 @@
 import AppKit
-import SwiftUI
-import ServiceManagement
-import UniformTypeIdentifiers
-import Security
+import ImageIO
 import MacLoadlyCore
+import OSLog
+import Security
+import ServiceManagement
+import SwiftUI
+import UniformTypeIdentifiers
 
-struct Phone: Decodable, Identifiable {
+struct Phone: Decodable, Equatable, Identifiable {
     var udid: String
     var name: String
     var connection: String
     var ready: Bool?
     var id: String { udid }
 }
-extension IPAPreview {
-    var image: NSImage? {
-        icon.flatMap(NSImage.init(data:))
-    }
+struct Account: Decodable, Equatable {
+    var signed_in: Bool
+    var email: String
+    var xcode_identity: Bool?
 }
-struct Account: Decodable { var signed_in: Bool; var email: String; var xcode_identity: Bool? }
-struct TrustedPhone: Decodable, Identifiable { var id: Int; var label: String }
+struct TrustedPhone: Decodable, Identifiable {
+    var id: Int
+    var label: String
+}
 struct LoginReply: Decodable {
     var login_status: String
     var method: String?
     var phones: [TrustedPhone]?
     var destination: String?
 }
-struct SecurityStatus: Decodable { var anisette_provider: String }
+struct SecurityStatus: Decodable, Equatable { var anisette_provider: String }
 struct DeviceSnapshot: Decodable {
     var devices: [Phone]
     var device_error: String
+    var apps: [ManagedApp]? = nil
 }
 
-struct Library: Decodable {
+struct DiagnosticReport: Codable {
+    struct Check: Codable, Identifiable {
+        enum Status: String, Codable {
+            case ok, warn, error
+
+            var appearance: (symbol: String, tint: Color, label: String) {
+                switch self {
+                case .ok: return ("checkmark.circle.fill", MacLoadlyTheme.success, "Đạt")
+                case .warn:
+                    return ("exclamationmark.triangle.fill", MacLoadlyTheme.warning, "Cảnh báo")
+                case .error: return ("xmark.circle.fill", MacLoadlyTheme.danger, "Lỗi")
+                }
+            }
+        }
+
+        var id: String { name }
+        let name: String
+        let status: Status
+        let message: String
+    }
+
+    let checks: [Check]
+}
+
+struct Library: Decodable, Equatable {
     var apps: [ManagedApp]
     var automatic: Bool
     var devices: [Phone]
     var account: Account
     var device_error: String
     var security: SecurityStatus
+    var accounts: [AppleAccount.SavedAccount]? = nil
 }
 enum BackendError: LocalizedError {
     case message(String)
-    var errorDescription: String? { if case let .message(value) = self { return value }; return nil }
+    var errorDescription: String? {
+        if case .message(let value) = self { return value }
+        return nil
+    }
 }
 
 enum Backend {
     // All requests sharing this vault are serialized by OperationLock.
     private static let vault = EngineVault()
-    static let smokeDataRoot = FileManager.default.temporaryDirectory.appendingPathComponent("MacLoadly-smoke-" + UUID().uuidString)
+    static let smokeDataRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "MacLoadly-smoke-" + UUID().uuidString)
     static var isSmokeTest: Bool {
-        CommandLine.arguments.contains("--security-smoke-test") || CommandLine.arguments.contains("--wifi-scan-smoke-test")
+        CommandLine.arguments.contains("--security-smoke-test")
+            || CommandLine.arguments.contains("--wifi-scan-smoke-test")
     }
     static func finishSmokeTest(_ code: Int32) -> Never {
         try? FileManager.default.removeItem(at: smokeDataRoot)
@@ -57,13 +92,22 @@ enum Backend {
     }
     static func checkBundleSignature() throws {
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
-              let code, SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures)), nil) == errSecSuccess else {
-            throw BackendError.message("Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi xử lý phiên Apple.")
+        guard
+            SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess,
+            let code,
+            SecStaticCodeCheckValidity(
+                code,
+                SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures)),
+                nil) == errSecSuccess
+        else {
+            throw BackendError.message(
+                "Bản app đã thay đổi hoặc chữ ký không hợp lệ. Dừng trước khi xử lý phiên Apple.")
         }
     }
 
-    static func request(_ fields: [String: Any]) async throws -> Data {
+    static func request(
+        _ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)? = nil
+    ) async throws -> Data {
         return try await Task.detached(priority: .utility) {
             // Validate bundled resources before using session data. Ad hoc signing
             // detects modification; it is not developer identity/notarization.
@@ -74,41 +118,84 @@ enum Backend {
             let smoke = isSmokeTest
             let root = smoke ? smokeDataRoot : OperationLock.dataRoot
             return try await OperationLock.withAsyncLock(at: root) {
-                let coordinator = NativeBackend(root: root, resources: resources, vault: vault,
-                                                bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
+                let coordinator = NativeBackend(
+                    root: root, resources: resources, vault: vault,
+                    bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
                 let file = root.appendingPathComponent("session-v2.enc")
                 try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
                 return try await vault.withPersistence(to: file) {
-                    try await JSONSerialization.data(withJSONObject: coordinator.run(fields))
+                    try await JSONSerialization.data(withJSONObject: coordinator.run(fields, renewalProgress: renewalProgress))
                 }
             }
         }.value
     }
 
-
 }
 
 @MainActor final class Model: ObservableObject {
+    private static let checkIntervalKey = "renewalCheckIntervalMinutes"
+    private static let diagnosticKey = "lastDiagnosticReport"
+    private static let ipaPreviewReadyMessage = "Đã đọc IPA. Kiểm tra thông tin rồi bấm Ký và cài."
+    private static let loginItemLogger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "vn.ntd.NTDLoadly",
+        category: "LoginItems")
+
     @Published var library: Library?
     @Published var busy = false
+    @Published private(set) var renewalProgress: RenewalProgress?
+    @Published private var loadingAccountIDs: Set<String>?
     @Published var message = "Đang tải thư viện…"
     @Published var error: String?
     @Published var selectedPhone = ""
-    @Published var selectedIPA: URL?
-    @Published var ipaPreview: IPAPreview?
+    @Published private(set) var selectedIPA: URL?
+    @Published private(set) var ipaPreview: IPAPreview?
 
-    @Published var loginEnabled = SMAppService.mainApp.status == .enabled
-    @Published var diagnostic = ""
+    @Published private(set) var loginItemStatus = SMAppService.mainApp.status
+    @Published private(set) var updatingLoginItem = false
+    @Published private var loginItemError: String?
+    @Published private(set) var checkIntervalMinutes: Int
+    @Published private(set) var diagnostic: DiagnosticReport?
+    @Published private(set) var diagnosticFailure: DiagnosticReport.Check?
+    @Published private(set) var diagnosing = false
     @Published var trustedPhones: [TrustedPhone] = []
     @Published var verificationMethod = ""
     @Published var verificationDestination = ""
     private var timer: Timer?
+    private let preferences: UserDefaults
     private var wakeObserver: NSObjectProtocol?
     let wifi = WifiBrowser()
     private var discoveryRefresh: Task<Void, Never>?
+    private var backgroundWork: Task<Void, Never>?
 
-    init() {
-        if CommandLine.arguments.contains("--security-smoke-test") || CommandLine.arguments.contains("--wifi-scan-smoke-test") { return }
+    var isLoadingInitialAccount: Bool {
+        library == nil && (error == nil || loadingAccountIDs != nil)
+    }
+
+    func isRefreshingAccount(_ email: String) -> Bool {
+        loadingAccountIDs?.contains(email.lowercased()) == true
+    }
+
+    var loginEnabled: Bool { loginItemStatus == .enabled }
+
+    var loginItemMessage: String? {
+        loginItemError
+            ?? (loginItemStatus == .requiresApproval
+                ? "Cho phép MacLoadly trong Login Items để app mở khi bạn đăng nhập."
+                : nil)
+    }
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        let storedInterval = preferences.integer(forKey: Self.checkIntervalKey)
+        checkIntervalMinutes = storedInterval > 0 ? storedInterval : 30
+        if let savedReport = preferences.data(forKey: Self.diagnosticKey) {
+            diagnostic = try? JSONDecoder().decode(DiagnosticReport.self, from: savedReport)
+        }
+        if CommandLine.arguments.contains("--security-smoke-test")
+            || CommandLine.arguments.contains("--wifi-scan-smoke-test")
+        {
+            return
+        }
         wifi.onUpdate = { [weak self] in
             guard let self else { return }
             self.objectWillChange.send()
@@ -116,7 +203,7 @@ enum Backend {
             self.discoveryRefresh = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self else { return }
-                while self.busy {
+                while self.busy || self.backgroundWork != nil {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if Task.isCancelled { return }
                 }
@@ -124,9 +211,7 @@ enum Backend {
             }
         }
         wifi.start()
-        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.perform("tick", quiet: true) }
-        }
+        scheduleCheckTimer()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -135,61 +220,165 @@ enum Backend {
         Task { await perform("tick", quiet: true) }
     }
 
+    func setCheckIntervalMinutes(_ value: Int) {
+        let minutes = max(value, 1)
+        guard minutes != checkIntervalMinutes else { return }
+        preferences.set(minutes, forKey: Self.checkIntervalKey)
+        checkIntervalMinutes = minutes
+        if timer != nil { scheduleCheckTimer() }
+    }
+
+    private func scheduleCheckTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(
+            withTimeInterval: TimeInterval(checkIntervalMinutes) * 60, repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.backgroundWork?.value
+                await self.perform("tick", quiet: true)
+            }
+        }
+    }
+
     func apply(_ data: Data) throws {
         let firstLoad = library == nil
-        library = try JSONDecoder().decode(Library.self, from: data)
-        if firstLoad { selectedPhone = library?.devices.first(where: { $0.ready != false })?.udid ?? "" }
+        let snapshot = try JSONDecoder().decode(Library.self, from: data)
+        if library != snapshot { library = snapshot }
+        if firstLoad, let phone = snapshot.devices.first(where: { $0.ready != false }) {
+            selectedPhone = phone.udid
+        }
         updateSelectedPhone()
 
-        let failed = library?.apps.filter { !($0.last_error ?? "").isEmpty }.count ?? 0
-        message = failed > 0 ? "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới." : "Đã kiểm tra lúc \(Date().formatted(date: .omitted, time: .shortened))"
+        let failed = snapshot.apps.filter { !($0.last_error ?? "").isEmpty }.count
+        let summary =
+            failed > 0
+            ? "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới."
+            : "Đã kiểm tra lúc \(Date().formatted(date: .omitted, time: .shortened))"
+        if message != summary { message = summary }
     }
 
     private func updateSelectedPhone() {
-        if !(library?.devices.contains(where: { $0.udid == selectedPhone }) ?? false) {
+        if !selectedPhone.isEmpty,
+            library?.devices.contains(where: { $0.udid == selectedPhone }) != true
+        {
             selectedPhone = ""
         }
     }
 
-    func checkDevices() async {
-        guard !busy, library != nil else { return }
+    func beginInteractiveWork() async -> Bool {
+        guard !busy, !Task.isCancelled else { return false }
         busy = true
+        await backgroundWork?.value
+        if Task.isCancelled {
+            busy = false
+            return false
+        }
+        return true
+    }
+
+    private func runWork(quiet: Bool, _ operation: @escaping @MainActor () async -> Void) async {
+        if quiet {
+            guard !busy, backgroundWork == nil, !Task.isCancelled else { return }
+            let task = Task {
+                await operation()
+                backgroundWork = nil
+            }
+            backgroundWork = task
+            await task.value
+            return
+        }
+        guard await beginInteractiveWork() else { return }
         defer { busy = false }
-        do {
-            let data = try await Backend.request(["action": "devices", "bonjour": wifi.endpoints])
-            let result = try JSONDecoder().decode(DeviceSnapshot.self, from: data)
-            library?.devices = result.devices
-            library?.device_error = result.device_error
-            updateSelectedPhone()
-        } catch {
-            library?.devices = []
-            library?.device_error = error.localizedDescription
+        await operation()
+    }
+
+    func checkDevices(quiet: Bool = false) async {
+        guard library != nil else { return }
+        await runWork(quiet: quiet) { [self] in
+            let snapshot: DeviceSnapshot
+            do {
+                let data = try await Backend.request([
+                    "action": "devices", "bonjour": wifi.endpoints,
+                ])
+                snapshot = try JSONDecoder().decode(DeviceSnapshot.self, from: data)
+            } catch {
+                snapshot = DeviceSnapshot(devices: [], device_error: error.localizedDescription)
+            }
+            guard var current = library else { return }
+            current.devices = snapshot.devices
+            current.device_error = snapshot.device_error
+            current.apps = snapshot.apps ?? current.apps
+            guard library != current else { return }
+            library = current
             updateSelectedPhone()
         }
     }
 
     func perform(_ action: String, fields: [String: Any] = [:], quiet: Bool = false) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        if !quiet { error = nil }
-        message = action == "install" ? "Đang ký và cài IPA…" : "Đang kiểm tra…"
-        do {
-            var request = fields
-            request["action"] = action
-            request["bonjour"] = wifi.endpoints
-            let data = try await Backend.request(request)
-            try apply(data)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
-            message = action == "install" ? "Thêm IPA chưa hoàn tất. Chưa xác nhận cài thành công; không tự thử lại thao tác thêm IPA." : "Chưa hoàn tất. Xem lỗi để xử lý trước khi thử lại."
+        await runWork(quiet: quiet) { [self] in
+            let reportsRenewal = !quiet && (action == "refresh" || action == "tick")
+            let loadsAccounts =
+                library == nil || action == "refresh_accounts" || action == "select_account"
+            if loadsAccounts {
+                let onlyMissing = fields["only_missing"] as? Bool == true
+                let accounts = (library?.accounts ?? []).filter {
+                    !onlyMissing || !$0.hasTeamDetails
+                }
+                loadingAccountIDs = Set(accounts.map(\.id))
+            }
+            defer {
+                if loadsAccounts { loadingAccountIDs = nil }
+                if reportsRenewal { renewalProgress = nil }
+            }
+            if !quiet {
+                if error != nil { error = nil }
+                switch action {
+                case "install": message = "Đang ký và cài IPA…"
+                case "refresh": message = "Đang gia hạn…"
+                default: message = "Đang kiểm tra…"
+                }
+            }
+            do {
+                var request = fields
+                request["action"] = action
+                request["bonjour"] = wifi.endpoints
+                let data = try await (reportsRenewal ? requestRenewal(request) : Backend.request(request))
+                try apply(data)
+                if error != nil { error = nil }
+            } catch {
+                let description = error.localizedDescription
+                if self.error != description { self.error = description }
+                let summary =
+                    action == "install"
+                    ? "Thêm IPA chưa hoàn tất. Chưa xác nhận cài thành công; không tự thử lại thao tác thêm IPA."
+                    : "Chưa hoàn tất. Xem lỗi để xử lý trước khi thử lại."
+                if message != summary { message = summary }
+            }
         }
     }
 
+    private func requestRenewal(_ fields: [String: Any]) async throws -> Data {
+        let (updates, continuation) = AsyncStream<RenewalProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let response = Task {
+            defer { continuation.finish() }
+            return try await Backend.request(fields) { progress in
+                continuation.yield(progress)
+            }
+        }
+        for await update in updates { renewalProgress = update }
+        return try await response.value
+    }
+
+    func refreshAccountsOnAppearance() async {
+        guard !Backend.isSmokeTest else { return }
+        await backgroundWork?.value
+        guard library?.accounts?.contains(where: { !$0.hasTeamDetails }) == true else { return }
+        await perform("refresh_accounts", fields: ["only_missing": true], quiet: true)
+    }
+
     func changeLibrary(_ change: LibraryStore.Change) async {
-        guard !busy, library != nil else { return }
-        busy = true
+        guard library != nil, await beginInteractiveWork() else { return }
         error = nil
         defer { busy = false }
         do {
@@ -205,13 +394,18 @@ enum Backend {
         }
     }
 
-    func login(email: String, password: String, code: String) async -> String? {
-        guard !busy else { return nil }
-        busy = true
+    func login(email: String, password: String, code: String, phoneID: Int? = nil) async -> String?
+    {
+        guard await beginInteractiveWork() else { return nil }
         error = nil
         defer { busy = false }
         do {
-            let data = try await Backend.request(["action": "login", "email": email, "password": password, "code": code, "bonjour": wifi.endpoints])
+            var fields: [String: Any] = [
+                "action": "login", "email": email, "password": password, "code": code,
+                "bonjour": wifi.endpoints,
+            ]
+            if let phoneID { fields["phone_id"] = phoneID }
+            let data = try await Backend.request(fields)
             let result = try JSONDecoder().decode(LoginReply.self, from: data)
             let status = result.login_status
             if let phones = result.phones { trustedPhones = phones }
@@ -221,21 +415,28 @@ enum Backend {
                 try apply(await Backend.request(["action": "status", "bonjour": wifi.endpoints]))
             }
             return status
-        } catch { self.error = error.localizedDescription; return nil }
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
     }
 
     func requestSMS(email: String, phoneID: Int) async -> String? {
-        guard !busy else { return nil }
-        busy = true
+        guard await beginInteractiveWork() else { return nil }
         error = nil
         defer { busy = false }
         do {
-            let data = try await Backend.request(["action": "request_sms", "email": email, "phone_id": phoneID])
+            let data = try await Backend.request([
+                "action": "request_sms", "email": email, "phone_id": phoneID,
+            ])
             let result = try JSONDecoder().decode(LoginReply.self, from: data)
             verificationMethod = result.method ?? "sms"
             verificationDestination = result.destination ?? ""
             return result.login_status
-        } catch { self.error = error.localizedDescription; return nil }
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
     }
 
     func addIPA() {
@@ -244,11 +445,21 @@ enum Backend {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadIPAPreview(url)
+    }
+
+    func clearIPASelection() {
         selectedIPA = nil
         ipaPreview = nil
+        if message == Self.ipaPreviewReadyMessage {
+            message = "Chưa chọn IPA."
+        }
+    }
+
+    private func loadIPAPreview(_ url: URL) {
+        clearIPASelection()
         Task {
-            guard !busy else { return }
-            busy = true
+            guard await beginInteractiveWork() else { return }
             error = nil
             message = "Đang đọc thông tin IPA…"
             defer { busy = false }
@@ -257,7 +468,7 @@ enum Backend {
                     try IPAInspection.preview(url)
                 }.value
                 selectedIPA = url
-                message = "Đã đọc IPA. Kiểm tra thông tin rồi bấm Ký và cài."
+                message = Self.ipaPreviewReadyMessage
             } catch {
                 self.error = error.localizedDescription
                 message = "Không đọc được IPA đã chọn."
@@ -276,38 +487,81 @@ enum Backend {
     func installSelectedIPA() { installSelectedIPA(useExistingSignature: false) }
 
     func installSelectedIPA(useExistingSignature: Bool) {
-        guard let url = selectedIPA, ipaPreview?.canInstall == true, !selectedPhone.isEmpty else { return }
+        guard let url = selectedIPA, ipaPreview?.canInstall == true, !selectedPhone.isEmpty else {
+            return
+        }
         Task {
-            await perform(useExistingSignature ? "install_signed" : "install", fields: ["ipa": url.path, "udid": selectedPhone])
-            if error == nil { message = useExistingSignature ? "Đã cài bằng chữ ký có sẵn và lưu vào danh sách." : "Đã ký và cài IPA." }
-            if error == nil { selectedIPA = nil; ipaPreview = nil }
+            await perform(
+                useExistingSignature ? "install_signed" : "install",
+                fields: ["ipa": url.path, "udid": selectedPhone])
+            if error == nil {
+                message =
+                    useExistingSignature
+                    ? "Đã cài bằng chữ ký có sẵn và lưu vào danh sách." : "Đã ký và cài IPA."
+                clearIPASelection()
+            }
         }
     }
 
+    func updateLoginItemStatus() {
+        let status = SMAppService.mainApp.status
+        guard loginItemStatus != status else { return }
+        loginItemStatus = status
+        loginItemError = nil
+    }
+
     func setLogin(_ enabled: Bool) {
+        guard !updatingLoginItem else { return }
+        updatingLoginItem = true
+        loginItemError = nil
         Task {
+            defer { updatingLoginItem = false }
+            let service = SMAppService.mainApp
+            updateLoginItemStatus()
+            let wasInactive = loginItemStatus == .notRegistered || loginItemStatus == .notFound
+            if enabled && loginItemStatus == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+                return
+            }
+            guard enabled ? !loginEnabled : !wasInactive else { return }
             do {
-                if enabled { try SMAppService.mainApp.register() }
-                else { try await SMAppService.mainApp.unregister() }
-                loginEnabled = SMAppService.mainApp.status == .enabled
-                if enabled && !loginEnabled {
-                    SMAppService.openSystemSettingsLoginItems()
-                    error = "Hãy cho phép MacLoadly trong Login Items của macOS."
-                }
-            } catch { self.error = error.localizedDescription }
+                if enabled { try service.register() } else { try await service.unregister() }
+            } catch {
+                let failure = error as NSError
+                Self.loginItemLogger.error(
+                    "Service Management error: \(failure.domain, privacy: .public) \(failure.code)")
+            }
+            updateLoginItemStatus()
+            if enabled && loginItemStatus == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else if enabled && !loginEnabled {
+                loginItemError =
+                    "macOS chưa cho phép đăng ký tự động. Trong Open at Login, bấm + và chọn MacLoadly.app."
+            } else if !enabled && loginItemStatus != .notRegistered && loginItemStatus != .notFound
+            {
+                loginItemError =
+                    "macOS chưa gỡ mục khởi động. Trong Open at Login, chọn MacLoadly rồi bấm nút trừ."
+            }
         }
     }
 
     func diagnose() async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
+        guard await beginInteractiveWork() else { return }
+        diagnosing = true
+        diagnosticFailure = nil
+        defer {
+            diagnosing = false
+            busy = false
+        }
         do {
             let data = try await Backend.request(["action": "doctor", "bonjour": wifi.endpoints])
-            let object = try JSONSerialization.jsonObject(with: data)
-            let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-            diagnostic = String(decoding: pretty, as: UTF8.self)
-        } catch { self.error = error.localizedDescription }
+            let report = try JSONDecoder().decode(DiagnosticReport.self, from: data)
+            preferences.set(try JSONEncoder().encode(report), forKey: Self.diagnosticKey)
+            diagnostic = report
+        } catch {
+            diagnosticFailure = .init(
+                name: "Kiểm tra hệ thống", status: .error, message: error.localizedDescription)
+        }
     }
 }
 
@@ -315,11 +569,169 @@ func readableDate(_ value: String?) -> String {
     guard let value else { return "Chưa xác định" }
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let date = formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return value }
+    guard let date = formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value) else {
+        return value
+    }
     return date.formatted(date: .abbreviated, time: .shortened)
 }
 
+enum MacLoadlyTheme {
+    static let background = LinearGradient(
+        colors: [
+            Color(red: 0.08, green: 0.18, blue: 0.23),
+            Color(red: 0.07, green: 0.11, blue: 0.19),
+            Color(red: 0.05, green: 0.07, blue: 0.13),
+        ],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+    static let panel = Color.white.opacity(0.055)
+    static let primary = Color(red: 0.12, green: 0.39, blue: 0.46)
+    static let accent = Color(red: 0.43, green: 0.94, blue: 0.83)
+    static let success = Color(red: 0.53, green: 0.90, blue: 0.71)
+    static let warning = Color(red: 1, green: 0.82, blue: 0.48)
+    static let danger = Color(red: 0.94, green: 0.67, blue: 0.68)
+    static let buttonFont = Font.system(size: 12)
+    static let checkboxSize: ControlSize = .small
+    static let switchSize: ControlSize = .mini
+}
+
+struct MacLoadlyButtonStyle<Base: PrimitiveButtonStyle>: PrimitiveButtonStyle {
+    let base: Base
+
+    init(_ base: Base) { self.base = base }
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role, action: configuration.trigger) {
+            configuration.label.font(MacLoadlyTheme.buttonFont)
+        }
+        .buttonStyle(base)
+    }
+}
+
+extension View {
+    func macLoadlyPrimaryButtonStyle() -> some View {
+        buttonStyle(MacLoadlyButtonStyle(.borderedProminent))
+            .tint(MacLoadlyTheme.primary)
+    }
+}
+
+struct AppleAccountLoadingIndicator: View {
+    var showsLabel = true
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            if showsLabel { Text("Đang tải tài khoản…").font(MacLoadlyTheme.buttonFont) }
+        }
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Đang tải dữ liệu tài khoản Apple")
+        .help("Đang tải dữ liệu tài khoản Apple")
+    }
+}
+
+private struct ManagedAppExpiry {
+    private static let day: TimeInterval = 24 * 60 * 60
+    private static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "HH:mm dd/MM/yyyy"
+        return formatter
+    }()
+
+    private let date: Date
+    private let remaining: TimeInterval
+
+    init?(_ value: String?, now: Date) {
+        guard let date = try? RenewalPolicy.date(value) else { return nil }
+        self.date = date
+        remaining = date.timeIntervalSince(now)
+    }
+
+    var formattedDate: String { Self.formatter.string(from: date) }
+
+    var remainingFraction: CGFloat {
+        CGFloat(min(max(remaining / (7 * Self.day), 0), 1))
+    }
+
+    var remainingLabel: String {
+        if remaining <= 0 { return "Đã hết hạn" }
+        if remaining < Self.day { return "Dưới 1 ngày" }
+        return "\(Int(remaining / Self.day)) ngày"
+    }
+
+    var tint: Color {
+        if remaining > 4 * Self.day { return MacLoadlyTheme.success }
+        if remaining >= 2 * Self.day { return MacLoadlyTheme.warning }
+        return MacLoadlyTheme.danger
+    }
+}
+
+struct MacLoadlySheet<Content: View, Footer: View>: View {
+    let title: String
+    let systemImage: String
+    @ViewBuilder let content: Content
+    @ViewBuilder let footer: Footer
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(MacLoadlyTheme.accent)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        MacLoadlyTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10)
+                    )
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            Divider()
+            content
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+            Divider()
+            footer
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+        }
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(MacLoadlyButtonStyle(.automatic))
+        .background { MacLoadlyTheme.background }
+    }
+}
+
 struct ContentView: View {
+    private enum Section: CaseIterable {
+        case install, managedApps, appleAccount, settings
+
+        var title: String {
+            switch self {
+            case .install: return "Cài IPA"
+            case .managedApps: return "App đã quản lý"
+            case .appleAccount: return "Tài khoản Apple"
+            case .settings: return "Cài đặt"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .install: return "shippingbox"
+            case .managedApps: return "square.stack"
+            case .appleAccount: return "person.crop.circle"
+            case .settings: return "gearshape"
+            }
+        }
+    }
+
     @EnvironmentObject var model: Model
     @State private var loginSheet = false
     @State private var identitySheet = false
@@ -328,8 +740,10 @@ struct ContentView: View {
     @State private var identityPassword = ""
 
     @State private var removeTarget: ManagedApp?
+    @State private var confirmingRemoval = false
 
-    @State private var showSettings = false
+    @State private var section: Section = .install
+    @State private var checkIntervalDraft = ""
 
     private var activePhone: Phone? {
         model.library?.devices.first { $0.udid == model.selectedPhone }
@@ -340,120 +754,523 @@ struct ContentView: View {
     }
 
     private var signedIn: Bool { model.library?.account.signed_in == true }
+    private var savedAccounts: [AppleAccount.SavedAccount] { model.library?.accounts ?? [] }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    deviceCard
-                    ipaCard
-                    managedApps
-                }
-                .frame(maxWidth: 920)
-                .padding(.horizontal, 28).padding(.vertical, 24)
-                .frame(maxWidth: .infinity)
+        HStack(spacing: 0) {
+            if #available(macOS 14.0, *) {
+                sidebar.focusEffectDisabled()
+            } else {
+                sidebar
             }
-            footer
+            Divider()
+            VStack(spacing: 0) {
+                header
+                ScrollView {
+                    sectionContent
+                        .frame(maxWidth: 920, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
+                }
+                .id(section)
+                if let error = model.error {
+                    Label(error, systemImage: "exclamationmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(MacLoadlyTheme.danger)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 12)
+                        .overlay(alignment: .top) { Divider() }
+                }
+            }
+            .frame(maxWidth: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .buttonStyle(MacLoadlyButtonStyle(.automatic))
         .frame(minWidth: 720, minHeight: 560)
+        .background { MacLoadlyTheme.background.ignoresSafeArea() }
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .preferredColorScheme(.dark)
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { break }
-                await model.checkDevices()
+                await model.checkDevices(quiet: true)
             }
         }
         .sheet(isPresented: $certificateSheet) { CertificateView().environmentObject(model) }
-        .sheet(isPresented: $identitySheet, onDismiss: { identityPassword = ""; identityURL = nil }) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Nhập danh tính ký Xcode").font(.headline)
-                Text(identityURL?.lastPathComponent ?? "").foregroundStyle(.secondary)
-                SecureField("Mật khẩu file .p12", text: $identityPassword)
-                    .disabled(model.busy)
-                if let error = model.error {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
-                }
-                HStack {
-                    Button("Đóng") { identitySheet = false }.disabled(model.busy)
-                    Spacer()
-                    Button("Nhập") {
-                        guard let url = identityURL else { return }
-                        Task {
-                            await model.perform("import_xcode_identity", fields: ["p12": url.path, "password": identityPassword])
-                            identityPassword = ""
-                            if model.error == nil { identitySheet = false }
-                        }
-                    }.buttonStyle(.borderedProminent).disabled(model.busy)
-                }
-            }.padding(24).frame(width: 460).interactiveDismissDisabled(model.busy)
+        .sheet(
+            isPresented: $identitySheet,
+            onDismiss: {
+                identityPassword = ""
+                identityURL = nil
+            }
+        ) {
+            identityImport
         }
         .sheet(isPresented: $loginSheet) { LoginView().environmentObject(model) }
 
-        .sheet(isPresented: Binding(get: { !model.diagnostic.isEmpty }, set: { if !$0 { model.diagnostic = "" } })) {
-            VStack {
-                ScrollView { Text(model.diagnostic).font(.system(.caption, design: .monospaced)).textSelection(.enabled).padding() }
-                Button("Đóng") { model.diagnostic = "" }.padding()
-            }.frame(width: 680, height: 460)
-        }
-        .confirmationDialog("Ngừng quản lý \(removeTarget?.name ?? "app")?", isPresented: Binding(get: { removeTarget != nil }, set: { if !$0 { removeTarget = nil } })) {
-            Button("Ngừng quản lý", role: .destructive) {
-                if let app = removeTarget { Task { await model.changeLibrary(.forget(id: app.id)) } }
+        .alert("Ngừng quản lý ứng dụng?", isPresented: $confirmingRemoval, presenting: removeTarget)
+        { app in
+            Button("Đóng", role: .cancel) { removeTarget = nil }
+                .keyboardShortcut(.defaultAction)
+            Button("Xác nhận", role: .destructive) {
                 removeTarget = nil
+                Task { await model.changeLibrary(.forget(id: app.id)) }
             }
-        } message: { Text("App và dữ liệu trên iPhone vẫn được giữ lại.") }
+            .disabled(model.busy)
+        } message: { app in
+            Text(
+                "MacLoadly sẽ ngừng quản lý \(app.name ?? "ứng dụng"). App và dữ liệu trên iPhone vẫn được giữ lại."
+            )
+        }
     }
-    private var header: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "iphone.and.arrow.forward")
-                .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: 48, height: 48)
-                .background(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: RoundedRectangle(cornerRadius: 13))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("MacLoadly").font(.system(size: 25, weight: .semibold))
-                Text("Cài đặt và gia hạn app iPhone").font(.subheadline).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if signedIn {
-                Menu {
-                    Button("Nhập chứng chỉ Xcode…", action: chooseIdentity)
-                    Button("Quản lý chứng chỉ…") { certificateSheet = true }
-                    Divider()
-                    Button("Đăng xuất") { Task { await model.perform("logout") } }
-                } label: {
-                    Label(model.library?.account.email ?? "Apple Account", systemImage: "person.crop.circle")
+
+    private var identityImport: some View {
+        MacLoadlySheet(title: "Nhập danh tính ký Xcode", systemImage: "key") {
+            VStack(alignment: .leading, spacing: 14) {
+                if let identityURL {
+                    Label(identityURL.lastPathComponent, systemImage: "doc.text")
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(identityURL.lastPathComponent)
                 }
-                .frame(maxWidth: 260).disabled(model.busy)
-            } else {
-                Button("Đăng nhập Apple") { loginSheet = true }.disabled(model.busy)
+                SecureField("Mật khẩu file .p12", text: $identityPassword)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(model.busy)
+                if let error = model.error {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(MacLoadlyTheme.danger)
+                        .textSelection(.enabled)
+                }
             }
-            Button { showSettings.toggle() } label: { Image(systemName: "gearshape") }
-                .accessibilityLabel("Cài đặt")
-                .popover(isPresented: $showSettings) { settings }
+        } footer: {
+            HStack {
+                Button {
+                    identitySheet = false
+                } label: {
+                    Label("Đóng", systemImage: "xmark")
+                }
+                .disabled(model.busy)
+                Spacer()
+                if model.busy { ProgressView().controlSize(.small) }
+                Button {
+                    guard let url = identityURL else { return }
+                    Task {
+                        await model.perform(
+                            "import_xcode_identity",
+                            fields: ["p12": url.path, "password": identityPassword])
+                        identityPassword = ""
+                        if model.error == nil { identitySheet = false }
+                    }
+                } label: {
+                    Label("Nhập", systemImage: "square.and.arrow.down")
+                }
+                .macLoadlyPrimaryButtonStyle()
+                .disabled(model.busy)
+            }
+        }
+        .frame(width: 460)
+        .interactiveDismissDisabled(model.busy)
+    }
+
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.diagnose() }
+                } label: {
+                    Label("Chẩn đoán", systemImage: "stethoscope")
+                }
+                .disabled(model.busy)
+                if model.diagnosing {
+                    ProgressView().controlSize(.small)
+                    Text("Đang chẩn đoán…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let failure = model.diagnosticFailure {
+                diagnosticRow(failure)
+            }
+            if let report = model.diagnostic {
+                ForEach(report.checks) { check in
+                    diagnosticRow(check)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func diagnosticRow(_ check: DiagnosticReport.Check) -> some View {
+        let status = check.status.appearance
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: status.symbol)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(status.tint)
+                .frame(width: 20)
+                .accessibilityLabel(status.label)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(check.name).font(.headline)
+                Text(check.message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 50, height: 50)
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 4) {
+                ForEach(Section.allCases, id: \.self) { item in
+                    let selected = section == item
+                    Button {
+                        if item == .settings, !selected {
+                            checkIntervalDraft = String(model.checkIntervalMinutes)
+                        }
+                        section = item
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: item.icon)
+                                .foregroundStyle(selected ? MacLoadlyTheme.accent : Color.secondary)
+                                .frame(width: 19)
+                                .accessibilityHidden(true)
+                            Text(item.title).font(
+                                MacLoadlyTheme.buttonFont.weight(selected ? .semibold : .medium))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .background(
+                            selected ? MacLoadlyTheme.accent.opacity(0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 9)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MacLoadlyButtonStyle(.plain))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            Spacer(minLength: 0)
+            sidebarStatus
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 22)
+        .padding(.bottom, 14)
+        .frame(width: 190)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(.black.opacity(0.13))
+    }
+
+    private var sidebarStatus: some View {
+        HStack(spacing: 4) {
+            Text(model.message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+                .help(model.message)
+            Spacer(minLength: 0)
+            Button {
+                Task { await model.perform("status") }
+            } label: {
+                Group {
+                    if model.busy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(MacLoadlyTheme.primary)
+                    }
+                }
+                .frame(width: 22, height: 22)
+            }
+            .buttonStyle(MacLoadlyButtonStyle(.borderless))
+            .accessibilityLabel("Kiểm tra")
+            .help("Kiểm tra")
+            .disabled(model.busy)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private var header: some View {
+        HStack {
+            Text(section.title)
+                .font(.system(size: 25, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            if section == .managedApps {
+                Button("Gia hạn tất cả") { Task { await model.perform("refresh") } }
+                    .disabled(
+                        model.busy
+                            || model.library?.apps.contains(where: { $0.signed_only != true })
+                                != true
+                    )
+            } else if section == .install && model.isLoadingInitialAccount {
+                AppleAccountLoadingIndicator()
+            } else if section == .install, let account = model.library?.account, account.signed_in {
+                if model.isRefreshingAccount(account.email) {
+                    AppleAccountLoadingIndicator(showsLabel: false)
+                }
+                Menu {
+                    ForEach(savedAccounts) { saved in
+                        Button {
+                            Task {
+                                await model.perform(
+                                    "select_account", fields: ["email": saved.email])
+                            }
+                        } label: {
+                            if saved.email == account.email {
+                                Label(saved.email, systemImage: "checkmark")
+                            } else {
+                                Text(verbatim: saved.email)
+                            }
+                        }
+                        .disabled(saved.email == account.email)
+                    }
+                    Divider()
+                    Button {
+                        loginSheet = true
+                    } label: {
+                        Label("Thêm tài khoản", systemImage: "person.badge.plus")
+                    }
+                } label: {
+                    Label(account.email, systemImage: "person.crop.circle")
+                        .font(MacLoadlyTheme.buttonFont)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .help("Tài khoản dùng để ký IPA mới")
+                .disabled(model.busy)
+            } else if section == .install && model.library == nil {
+                Text("Chưa tải được tài khoản").font(MacLoadlyTheme.buttonFont)
+                    .foregroundStyle(MacLoadlyTheme.warning)
+            }
         }
         .padding(.horizontal, 28).padding(.vertical, 16)
-        .background(.regularMaterial)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    @ViewBuilder private var sectionContent: some View {
+        switch section {
+        case .install:
+            VStack(spacing: 16) {
+                deviceCard
+                ipaCard
+            }
+        case .managedApps: managedApps
+        case .appleAccount: appleAccount
+        case .settings: settings
+        }
+    }
+
+    private var appleAccount: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 8) {
+                if model.isLoadingInitialAccount {
+                    AppleAccountLoadingIndicator()
+                } else if savedAccounts.isEmpty {
+                    Text(model.library == nil ? "Chưa tải được tài khoản" : "Chưa đăng nhập")
+                        .foregroundStyle(
+                            model.library == nil ? MacLoadlyTheme.warning : Color.secondary)
+                }
+                Spacer()
+                Group {
+                    if !savedAccounts.isEmpty {
+                        Button {
+                            Task { await model.perform("refresh_accounts") }
+                        } label: {
+                            Label("Tải lại", systemImage: "arrow.clockwise")
+                        }
+                        .help("Cập nhật loại team và thiết bị đã đăng ký với Apple")
+                    }
+                    Button {
+                        loginSheet = true
+                    } label: {
+                        Label("Thêm tài khoản", systemImage: "person.badge.plus")
+                    }
+                    .macLoadlyPrimaryButtonStyle()
+                }
+                .disabled(model.busy || model.library == nil)
+            }
+
+            ForEach(savedAccounts) { saved in
+                appleAccountCard(saved)
+            }
+
+            if signedIn {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Chứng chỉ ký").font(.headline)
+                    if model.library?.account.xcode_identity == true {
+                        Label("Đã nhập chứng chỉ Xcode", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(MacLoadlyTheme.success)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Nhập chứng chỉ Xcode…", action: chooseIdentity)
+                        Button("Quản lý chứng chỉ…") { certificateSheet = true }
+                    }.disabled(model.busy)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .task(id: model.library?.accounts?.map(\.id)) {
+            await model.refreshAccountsOnAppearance()
+        }
+    }
+
+    private func appleAccountCard(_ saved: AppleAccount.SavedAccount) -> some View {
+        let active = model.library?.account.email == saved.email
+        let quotas = (saved.registeredDevices ?? []).compactMap { item -> String? in
+            guard let limit = item.limit else { return nil }
+            let fraction = "\(item.count)/\(limit)"
+            return item.family.map { "\($0) \(fraction)" } ?? fraction
+        }
+        let team = [appleTeamType(saved.teamKind), saved.teamID.map { "Team \($0)" }].compactMap {
+            $0
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(saved.email, systemImage: "person.crop.circle")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(saved.email)
+                if active {
+                    Label("Đang dùng", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(MacLoadlyTheme.success)
+                        .fixedSize()
+                }
+                if model.isRefreshingAccount(saved.email) {
+                    AppleAccountLoadingIndicator(showsLabel: false)
+                }
+                Spacer()
+                if active {
+                    Button {
+                        Task { await model.perform("logout") }
+                    } label: {
+                        Label("Đăng xuất", systemImage: "rectangle.portrait.and.arrow.right")
+                            .foregroundStyle(MacLoadlyTheme.danger)
+                    }
+                    .disabled(model.busy)
+                } else {
+                    Button {
+                        Task {
+                            await model.perform("select_account", fields: ["email": saved.email])
+                        }
+                    } label: {
+                        Label("Chuyển", systemImage: "arrow.left.arrow.right")
+                    }
+                    .disabled(model.busy)
+                }
+            }
+            Text(verbatim: (team + quotas).joined(separator: " · "))
+                .font(.subheadline).foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func appleTeamType(_ kind: AppleAccount.TeamKind?) -> String {
+        switch kind {
+        case .personal: return "Personal Team"
+        case .developer: return "Apple Developer"
+        case .unknown, nil: return "Chưa rõ loại team"
+        }
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Cài đặt").font(.headline)
-            Toggle("Tự gia hạn khi iPhone kết nối", isOn: Binding(
-                get: { model.library?.automatic ?? true },
-                set: { enabled in Task { await model.changeLibrary(.setAutomatic(enabled)) } }
-            )).disabled(model.busy || model.library == nil)
-            Toggle("Mở MacLoadly khi đăng nhập Mac", isOn: Binding(get: { model.loginEnabled }, set: model.setLogin))
-            Text("MacLoadly kiểm tra app đến hạn mỗi 5 phút và khi Mac thức dậy.")
-                .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            Button("Chẩn đoán…") {
-                showSettings = false
-                Task { await model.diagnose() }
-            }.disabled(model.busy)
-        }.padding(18).frame(width: 320)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Tự gia hạn khi iPhone kết nối")
+                    Spacer()
+                    Toggle(
+                        "Tự gia hạn khi iPhone kết nối",
+                        isOn: Binding(
+                            get: { model.library?.automatic ?? true },
+                            set: { enabled in
+                                Task { await model.changeLibrary(.setAutomatic(enabled)) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(MacLoadlyTheme.switchSize)
+                    .tint(MacLoadlyTheme.primary)
+                    .disabled(model.busy || model.library == nil)
+                }
+                Divider()
+                HStack {
+                    Text("Kiểm tra gia hạn mỗi")
+                    Spacer()
+                    HStack(spacing: 6) {
+                        TextField("Số phút", text: $checkIntervalDraft)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 52)
+                        Text("phút")
+                        if let minutes = Int(
+                            checkIntervalDraft.trimmingCharacters(in: .whitespacesAndNewlines)),
+                            minutes > 0, minutes != model.checkIntervalMinutes
+                        {
+                            Button("Áp dụng") {
+                                model.setCheckIntervalMinutes(minutes)
+                                checkIntervalDraft = String(model.checkIntervalMinutes)
+                            }
+                        }
+                    }
+                }
+                Text("MacLoadly cũng kiểm tra khi mở app và khi Mac thức dậy.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Text("Bật bảng điều khiển khi khởi động")
+                    Spacer()
+                    Toggle(
+                        "Bật bảng điều khiển khi khởi động",
+                        isOn: Binding(get: { model.loginEnabled }, set: model.setLogin)
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(MacLoadlyTheme.switchSize)
+                    .tint(MacLoadlyTheme.primary)
+                    .disabled(model.updatingLoginItem)
+                }
+                if let message = model.loginItemMessage {
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(MacLoadlyTheme.warning)
+                    Button {
+                        SMAppService.openSystemSettingsLoginItems()
+                    } label: {
+                        Label("Mở Login Items", systemImage: "gearshape")
+                    }
+                }
+            }
+            .padding(16)
+            .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+            diagnosticsSection
+        }
+        .onAppear { model.updateLoginItemStatus() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            model.updateLoginItemStatus()
+        }
     }
 
     private var deviceCard: some View {
@@ -463,148 +1280,279 @@ struct ContentView: View {
                 Spacer()
                 Button {
                     Task { await model.checkDevices() }
-                } label: { Label("Quét lại", systemImage: "arrow.clockwise") }
+                } label: {
+                    Label("Quét lại", systemImage: "arrow.clockwise")
+                }
                 .disabled(model.busy || model.library == nil)
             }
             Picker("iPhone hoặc iPad", selection: $model.selectedPhone) {
                 Text("Chọn iPhone / iPad").tag("")
                 ForEach(model.library?.devices ?? []) { phone in
-                    Text("\(phone.name) · \(phone.connection) · …\(phone.udid.suffix(6))").tag(phone.udid)
+                    Text("\(phone.name) · \(phone.connection) · …\(phone.udid.suffix(6))").tag(
+                        phone.udid)
                 }
             }.labelsHidden()
             if let issue = model.library?.device_error, !issue.isEmpty {
-                Label(issue, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
-                    .textSelection(.enabled)
+                Label(issue, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(
+                    MacLoadlyTheme.warning
+                )
+                .textSelection(.enabled)
             } else if let activePhone {
-                Label(activePhone.ready == false ? "Chưa xác thực ghép đôi" : "Đã kết nối",
-                      systemImage: activePhone.ready == false ? "exclamationmark.circle" : "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(activePhone.ready == false ? Color.orange : Color.green)
+                Label(
+                    activePhone.ready == false ? "Chưa xác thực ghép đôi" : "Đã kết nối",
+                    systemImage: activePhone.ready == false
+                        ? "exclamationmark.circle" : "checkmark.circle.fill"
+                )
+                .font(.caption).foregroundStyle(
+                    activePhone.ready == false ? MacLoadlyTheme.warning : MacLoadlyTheme.success)
             } else if model.library?.devices.isEmpty != false {
-                Text("Bật Wi-Fi trên iPhone hoặc kết nối cáp USB.").font(.caption).foregroundStyle(.secondary)
+                Text("Bật Wi-Fi trên iPhone hoặc kết nối cáp USB.").font(.caption).foregroundStyle(
+                    .secondary)
             }
-        }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 14))
+        }.padding(16).background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var ipaCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Cài đặt IPA", systemImage: "shippingbox").font(.headline)
+                Label("Gói IPA", systemImage: "shippingbox").font(.headline)
                 Spacer()
                 if model.ipaPreview != nil {
                     Button("Đổi IPA…", action: model.addIPA).disabled(model.busy)
                 }
             }
             if let preview = model.ipaPreview, let url = model.selectedIPA {
-                HStack(spacing: 14) {
-                    if let image = preview.image {
-                        Image(nsImage: image).resizable().scaledToFit()
-                            .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 12))
-                    } else {
-                        Image(systemName: "app.dashed").font(.system(size: 32))
-                            .frame(width: 56, height: 56).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 14) {
+                    VStack(spacing: 5) {
+                        IPAIcon(source: .preview(preview.icon), size: 56, cornerRadius: 12, placeholderSize: 32)
+                            .equatable()
+                        Button(action: model.clearIPASelection) {
+                            Label("Bỏ chọn", systemImage: "xmark.circle")
+                                .foregroundStyle(MacLoadlyTheme.danger)
+                        }
+                        .buttonStyle(MacLoadlyButtonStyle(.borderless))
+                        .help("Bỏ chọn IPA")
+                        .disabled(model.busy)
                     }
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(preview.display_name ?? url.deletingPathExtension().lastPathComponent).font(.title3.bold())
-                        Text("\(url.lastPathComponent) · v\(preview.version ?? "?")").font(.subheadline).foregroundStyle(.secondary)
-                        Text(preview.bundle_id ?? "Thiếu Bundle ID").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(preview.display_name ?? url.deletingPathExtension().lastPathComponent)
+                            .font(.title3.bold())
+                        Text("\(url.lastPathComponent) · v\(preview.version ?? "?")").font(
+                            .subheadline
+                        ).foregroundStyle(.secondary)
+                        Text(preview.bundle_id ?? "Thiếu Bundle ID").font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
                     }.textSelection(.enabled)
                     Spacer()
                 }
                 if !preview.canInstall {
-                    Label(preview.encrypted == true ? "IPA bị mã hóa FairPlay." : "IPA thiếu Bundle ID hoặc không dành cho iOS.",
-                          systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+                    Label(
+                        preview.encrypted == true
+                            ? "IPA bị mã hóa FairPlay."
+                            : "IPA thiếu Bundle ID hoặc không dành cho iOS.",
+                        systemImage: "exclamationmark.triangle"
+                    ).font(.callout).foregroundStyle(MacLoadlyTheme.warning)
                 }
-                HStack(spacing: 10) {
-                    Spacer()
-                    if preview.has_embedded_provision == true {
-                        Button("Theo dõi app đã cài", action: model.trackSelectedIPA)
-                            .disabled(!installReady || !preview.canInstall)
-                        Button("Cài bằng chữ ký có sẵn") { model.installSelectedIPA(useExistingSignature: true) }
-                            .disabled(!installReady || !preview.canInstall)
-                    }
-                    if signedIn {
-                        Button(model.library?.account.xcode_identity == true ? "Ký bằng Xcode và cài" : "Ký và cài", action: model.installSelectedIPA)
-                            .buttonStyle(.borderedProminent).disabled(!installReady || !preview.canInstall)
-                    } else {
-                        Button("Đăng nhập để ký") { loginSheet = true }
-                            .disabled(model.busy || !preview.canInstall)
-                    }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { ipaActions(preview) }.fixedSize(
+                        horizontal: true, vertical: false)
+                    VStack(alignment: .trailing, spacing: 8) { ipaActions(preview) }
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
                 HStack {
                     Text("Chọn file IPA từ Mac để xem thông tin và cài lên iPhone.")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Chọn IPA…", action: model.addIPA)
-                        .buttonStyle(.borderedProminent).disabled(model.busy)
+                        .macLoadlyPrimaryButtonStyle()
+                        .disabled(model.busy)
                 }.padding(.vertical, 8)
             }
-        }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 14))
+        }.padding(16).background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    @ViewBuilder private func ipaActions(_ preview: IPAPreview) -> some View {
+        if preview.has_embedded_provision == true {
+            Button("Theo dõi app đã cài", action: model.trackSelectedIPA)
+                .disabled(!installReady || !preview.canInstall)
+            Button("Cài bằng chữ ký có sẵn") {
+                model.installSelectedIPA(useExistingSignature: true)
+            }
+            .disabled(!installReady || !preview.canInstall)
+        }
+        if signedIn {
+            Button(
+                model.library?.account.xcode_identity == true
+                    ? "Ký bằng Xcode và cài" : "Ký và cài", action: model.installSelectedIPA
+            )
+            .macLoadlyPrimaryButtonStyle()
+            .disabled(!installReady || !preview.canInstall)
+        } else {
+            Button("Đăng nhập để ký") { loginSheet = true }
+                .disabled(model.busy || !preview.canInstall)
+        }
     }
 
     private var managedApps: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("App đã quản lý", systemImage: "square.stack").font(.headline)
-                Spacer()
-                Button("Gia hạn tất cả") { Task { await model.perform("refresh") } }
-                    .disabled(model.busy || model.library?.apps.contains(where: { $0.signed_only != true }) != true)
-            }
-            if model.library?.apps.isEmpty != false {
-                Text("App đã cài qua MacLoadly sẽ xuất hiện tại đây.")
-                    .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 12)
-            }
-            ForEach(model.library?.apps ?? []) { app in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(app.name ?? app.bundle_id).font(.headline)
-                        Spacer()
-                        if app.signed_only == true {
-                            Text("Chỉ theo dõi").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Toggle("Tự gia hạn", isOn: Binding(get: { app.enabled }, set: { enabled in
-                                Task { await model.changeLibrary(.setEnabled(id: app.id, enabled: enabled)) }
-                            })).toggleStyle(.checkbox)
-                            Button("Gia hạn") { Task { await model.perform("refresh", fields: ["id": app.id]) } }
+        let appsByTeam = Dictionary(grouping: model.library?.apps ?? []) { app -> String? in
+            guard let team = app.team_id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !team.isEmpty
+            else { return nil }
+            return team.uppercased()
+        }
+        let knownTeams = appsByTeam.keys.compactMap { $0 }.sorted().map(Optional.some)
+        let teams = appsByTeam[nil] == nil ? knownTeams : knownTeams + [nil]
+
+        return TimelineView(.periodic(from: .now, by: 60)) { context in
+            VStack(alignment: .leading, spacing: 20) {
+                if teams.isEmpty {
+                    Text("App đã cài qua MacLoadly sẽ xuất hiện tại đây.")
+                        .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 12)
+                }
+                ForEach(teams, id: \.self) { team in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(team.map { "Team \($0)" } ?? "Chưa rõ team")
+                            .font(.headline).foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(appsByTeam[team] ?? []) { app in
+                            managedAppCard(
+                                app, expiry: ManagedAppExpiry(app.expires_at, now: context.date))
                         }
-                        Button(role: .destructive) { removeTarget = app } label: { Image(systemName: "ellipsis.circle") }
-                            .help("Ngừng quản lý app")
-                            .accessibilityLabel("Ngừng quản lý app")
                     }
-                    Text("\(app.bundle_id) · iPhone …\(app.udid.suffix(8))").font(.caption).foregroundStyle(.secondary)
-                    if app.signed_only == true {
-                        if let expiry = app.expires_at {
-                            Text("Profile hết hạn \(readableDate(expiry))").font(.caption)
-                        } else {
-                            Text("Đã xác nhận app có trên iPhone").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("Hết hạn \(readableDate(app.expires_at)) · Lần cuối \(readableDate(app.last_success))").font(.caption)
-                    }
-                    if let error = app.last_error, !error.isEmpty {
-                        Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                    }
-                }.padding(14).background(panel, in: RoundedRectangle(cornerRadius: 12)).disabled(model.busy)
+                }
             }
         }
     }
 
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if let error = model.error {
-                Label(error, systemImage: "exclamationmark.circle.fill")
-                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
-            }
-            HStack(spacing: 8) {
-                if model.busy { ProgressView().controlSize(.small) }
-                Text(model.message).font(.caption).foregroundStyle(.secondary)
+    private func managedAppCard(_ app: ManagedApp, expiry: ManagedAppExpiry?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                HStack(spacing: 6) {
+                    IPAIcon(source: .managed(app.icon), size: 20, cornerRadius: 5, placeholderSize: 15)
+                        .equatable()
+                    Text(app.name ?? "Ứng dụng").font(.headline).lineLimit(1)
+                }
                 Spacer()
-                Button("Kiểm tra") { Task { await model.perform("status") } }.disabled(model.busy)
+                if app.signed_only == true {
+                    Text("Chỉ theo dõi").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Toggle(
+                        "Tự gia hạn",
+                        isOn: Binding(
+                            get: { app.enabled },
+                            set: { enabled in
+                                Task {
+                                    await model.changeLibrary(
+                                        .setEnabled(id: app.id, enabled: enabled))
+                                }
+                            })
+                    )
+                    .toggleStyle(.checkbox)
+                    .controlSize(MacLoadlyTheme.checkboxSize)
+                    .tint(MacLoadlyTheme.primary)
+                }
             }
-        }.padding(.horizontal, 28).padding(.vertical, 12).background(.regularMaterial)
+            Text(verbatim: "\(deviceName(for: app)) · \(app.udid)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if let progress = model.renewalProgress, progress.appID == app.id {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(progress.stage.label).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(progress.percent)%").monospacedDigit()
+                    }
+                    .font(.caption.weight(.medium))
+                    ProgressView(value: Double(progress.percent), total: 100)
+                        .tint(MacLoadlyTheme.accent)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Tiến độ gia hạn ước tính")
+                .accessibilityValue("\(progress.stage.label) \(progress.percent)%")
+            } else if let error = app.last_error, !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(
+                    .enabled)
+            }
+            let expiryStatus = Group {
+                if let expiry {
+                    HStack(spacing: 8) {
+                        Text("Hết hạn \(expiry.formattedDate)")
+                            .font(.caption)
+                            .monospacedDigit()
+                        managedExpiryBadge(expiry)
+                    }
+                } else {
+                    Text(app.signed_only == true ? "Đã xác nhận app có trên iPhone" : "Chưa rõ hạn")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            let actions = HStack(spacing: 8) {
+                Button(role: .destructive) {
+                    removeTarget = app
+                    confirmingRemoval = true
+                } label: {
+                    Label("Ngừng quản lý", systemImage: "minus.circle")
+                        .foregroundStyle(MacLoadlyTheme.danger)
+                }
+                if app.signed_only != true {
+                    Button {
+                        Task { await model.perform("refresh", fields: ["id": app.id]) }
+                    } label: {
+                        Label("Gia hạn", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    expiryStatus.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    actions
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    expiryStatus
+                    actions.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        }
+        .padding(14)
+        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+        .disabled(model.busy)
     }
 
-    private var panel: Color { Color(nsColor: .controlBackgroundColor) }
+    private func managedExpiryBadge(_ expiry: ManagedAppExpiry) -> some View {
+        let tint = expiry.tint
+        return Text(expiry.remainingLabel)
+            .font(.caption.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .fixedSize()
+            .background {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        tint.opacity(0.07)
+                        tint.opacity(0.22).frame(
+                            width: geometry.size.width * expiry.remainingFraction)
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .overlay { Capsule().strokeBorder(tint.opacity(0.28)) }
+            .accessibilityLabel(
+                expiry.remainingFraction > 0
+                    ? "Còn lại \(expiry.remainingLabel.lowercased())" : expiry.remainingLabel)
+    }
+
+    private func deviceName(for app: ManagedApp) -> String {
+        let udid = RenewalPolicy.deviceKey(app.udid)
+        let connected = model.library?.devices.first { RenewalPolicy.deviceKey($0.udid) == udid }
+        return ManagedApp.knownDeviceName(connected?.name)
+            ?? ManagedApp.knownDeviceName(app.device_name)
+            ?? "Thiết bị"
+    }
 
     private func chooseIdentity() {
         let picker = NSOpenPanel()
@@ -616,6 +1564,57 @@ struct ContentView: View {
         }
     }
 
+}
+
+private struct IPAIcon: View, Equatable {
+    enum Source: Equatable {
+        case preview(Data?)
+        case managed(String?)
+
+        var data: Data? {
+            switch self {
+            case .preview(let data): return data
+            case .managed(let icon): return ManagedApp.decodeIcon(icon)
+            }
+        }
+    }
+
+    let source: Source
+    let size: CGFloat
+    let cornerRadius: CGFloat
+    let placeholderSize: CGFloat
+
+    var body: some View {
+        Group {
+            if let image {
+                image.resizable().scaledToFit()
+            } else {
+                Image(systemName: "app.dashed").font(.system(size: placeholderSize))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .accessibilityHidden(true)
+    }
+
+    private var image: Image? {
+        guard let data = source.data else { return nil }
+        let scale: CGFloat = 2
+        if let imageSource = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+            let thumbnail = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(size * scale),
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary)
+        {
+            return Image(decorative: thumbnail, scale: scale)
+        }
+        return NSImage(data: data).map { Image(nsImage: $0) }
+    }
 }
 
 struct DevelopmentCertificate: Decodable, Identifiable {
@@ -642,38 +1641,37 @@ struct CertificateView: View {
     @State private var result: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Chứng chỉ phát triển").font(.title2.bold())
-            if let listing {
-                Text("\(listing.email) · Team \(listing.team)").foregroundStyle(.secondary)
-                if listing.certificates.isEmpty {
-                    Text("Apple không trả về chứng chỉ có thể chọn.")
+        MacLoadlySheet(title: "Chứng chỉ phát triển", systemImage: "checkmark.seal") {
+            if listing == nil && issue == nil {
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Đang tải chứng chỉ…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                List(listing.certificates) { certificate in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(certificate.name).font(.headline)
-                            Text("Sê-ri \(certificate.serial)")
-                            Text("Hết hạn \(readableDate(certificate.expires))")
-                        }.textSelection(.enabled)
-                        Spacer()
-                        Button("Thu hồi…", role: .destructive) {
-                            selected = certificate
-                            confirming = true
-                        }.disabled(model.busy)
-                    }.padding(.vertical, 4)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                certificateDetails
             }
-            if let issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
-            if let result { Text(result).foregroundStyle(.secondary) }
+        } footer: {
             HStack {
-                Button("Đóng") { dismiss() }.disabled(model.busy)
+                Button {
+                    dismiss()
+                } label: {
+                    Label("Đóng", systemImage: "xmark")
+                }
+                .disabled(model.busy)
                 Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
-                Button("Tải lại") { Task { await request() } }.disabled(model.busy)
+                if model.busy && listing != nil { ProgressView().controlSize(.small) }
+                Button {
+                    Task { await request(forceReload: true) }
+                } label: {
+                    Label("Tải lại", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.busy)
             }
         }
-        .padding(24).frame(width: 580, height: 400)
+        .frame(width: 580, height: 400)
         .task { await request() }
         .interactiveDismissDisabled(model.busy)
         .alert("Thu hồi chứng chỉ này?", isPresented: $confirming, presenting: selected) { cert in
@@ -682,20 +1680,82 @@ struct CertificateView: View {
                 Task { await request(revoking: cert) }
             }
         } message: { cert in
-            Text("\(cert.name) · Sê-ri \(cert.serial)\nCác app đã ký bằng chứng chỉ này có thể ngừng chạy. Apple không thể hoàn tác việc thu hồi.")
+            Text(
+                "\(cert.name) · Sê-ri \(cert.serial)\nCác app đã ký bằng chứng chỉ này có thể ngừng chạy. Apple không thể hoàn tác việc thu hồi."
+            )
         }
     }
 
-    @MainActor private func request(revoking certificate: DevelopmentCertificate? = nil) async {
-        guard !model.busy else { return }
-        model.busy = true
-        defer { model.busy = false; selected = nil }
+    private var certificateDetails: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if let issue {
+                    Label(issue, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(MacLoadlyTheme.danger)
+                        .textSelection(.enabled)
+                }
+                if let result {
+                    Label(result, systemImage: "info.circle").foregroundStyle(.secondary)
+                }
+                if let listing {
+                    Label(
+                        "\(listing.email) · Team \(listing.team)", systemImage: "person.crop.circle"
+                    )
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    if listing.certificates.isEmpty {
+                        Label("Apple không trả về chứng chỉ có thể chọn.", systemImage: "tray")
+                    }
+                    ForEach(listing.certificates) { certificate in
+                        certificateRow(certificate)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func certificateRow(_ certificate: DevelopmentCertificate) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "checkmark.seal")
+                .foregroundStyle(MacLoadlyTheme.accent)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(certificate.name).font(.headline)
+                Text("Sê-ri \(certificate.serial)").font(.system(.caption, design: .monospaced))
+                Text("Hết hạn \(readableDate(certificate.expires))").font(.caption)
+            }.textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button(role: .destructive) {
+                selected = certificate
+                confirming = true
+            } label: {
+                Label("Thu hồi…", systemImage: "trash")
+            }
+            .disabled(model.busy)
+        }
+        .padding(14)
+        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @MainActor private func request(
+        forceReload: Bool = false, revoking certificate: DevelopmentCertificate? = nil
+    ) async {
+        guard await model.beginInteractiveWork() else { return }
+        defer {
+            model.busy = false
+            selected = nil
+        }
         issue = nil
         result = nil
-        var fields: [String: Any] = ["action": "list_certificates"]
-        if let certificate, let listing {
-            fields = ["action": "revoke_certificate", "email": listing.email, "team": listing.team,
-                      "serial": certificate.serial, "fingerprint": certificate.fingerprint]
+        var fields: [String: Any] = ["action": "list_certificates", "force_reload": forceReload]
+        if let certificate {
+            guard let listing else { return }
+            fields = [
+                "action": "revoke_certificate", "email": listing.email, "team": listing.team,
+                "serial": certificate.serial, "fingerprint": certificate.fingerprint,
+            ]
         }
         do {
             let data = try await Backend.request(fields)
@@ -721,65 +1781,208 @@ struct LoginView: View {
     @State private var choosingPhone = false
     @State private var selectedPhoneID = -1
     @State private var acknowledged = false
+    @State private var smsResendAvailableAt = Date.distantPast
+
+    private var awaitingCode: Bool { needsCode || choosingPhone }
+
     var body: some View {
+        MacLoadlySheet(title: "Đăng nhập Apple", systemImage: "person.crop.circle") {
+            loginForm
+        } footer: {
+            loginActions
+        }
+        .textFieldStyle(.roundedBorder)
+        .frame(width: 500)
+        .interactiveDismissDisabled(model.busy)
+        .onDisappear {
+            password = ""
+            code = ""
+        }
+    }
+
+    private var loginForm: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Đăng nhập Apple").font(.title2.bold())
-            Text("Phiên Apple và khóa ký được lưu trong kho mã hóa. Mật khẩu Apple và mã 2FA chỉ dùng trong lúc xác thực.")
-                .font(.callout).foregroundStyle(.secondary)
-            Text("Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát.")
-                .font(.caption).foregroundStyle(.secondary)
+            Text(
+                "Phiên Apple và khóa ký được lưu trong kho mã hóa. Mật khẩu Apple và mã 2FA chỉ dùng trong lúc xác thực."
+            )
+            .font(.callout).foregroundStyle(.secondary)
+            Text(
+                "Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+            TextField("Email Apple", text: $email).disabled(model.busy || awaitingCode)
+            SecureField("Mật khẩu Apple", text: $password).disabled(model.busy || awaitingCode)
             Toggle("Tôi đã đọc thông tin kết nối bên trên", isOn: $acknowledged)
-            TextField("Email Apple", text: $email).disabled(model.busy || needsCode || choosingPhone)
-            SecureField("Mật khẩu Apple", text: $password).disabled(model.busy || needsCode || choosingPhone)
+                .controlSize(MacLoadlyTheme.checkboxSize)
+                .tint(MacLoadlyTheme.primary)
             if choosingPhone {
-                Text("Chọn số điện thoại tin cậy. Chưa yêu cầu gửi mã SMS.").font(.caption)
-                Picker("Nhận SMS tại", selection: $selectedPhoneID) {
+                Text("Nếu Apple đã gửi mã qua SMS, chọn số đã nhận rồi nhập mã bên dưới.").font(
+                    .caption)
+                Picker("Số điện thoại tin cậy", selection: $selectedPhoneID) {
                     ForEach(model.trustedPhones) { phone in Text(phone.label).tag(phone.id) }
                 }.disabled(model.busy)
             }
             if needsCode {
                 if model.verificationMethod == "sms" {
-                    Text("Apple đã chấp nhận yêu cầu SMS tới \(model.verificationDestination). Nhập mã trong tin nhắn; không dùng mã tạo thủ công cho nhánh SMS.").font(.caption)
-                    Button("Gửi lại SMS (cách ít nhất 60 giây)") {
-                        Task {
-                            if await model.requestSMS(email: email, phoneID: selectedPhoneID) == "2fa_required" { code = "" }
-                        }
-                    }.disabled(model.busy)
+                    Text("Nhập mã Apple gửi qua SMS tới \(model.verificationDestination).").font(
+                        .caption)
                 } else {
                     Text("Nhập mã từ thiết bị Apple tin cậy.").font(.caption)
-                    Text("Nếu không có thông báo, trên Mac đã đăng nhập cùng Apple Account: System Settings → [tên bạn] → Sign-In & Security → Two-Factor Authentication → Get a Verification Code.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(
+                        "Nếu không có thông báo, trên Mac đã đăng nhập cùng Apple Account: System Settings → [tên bạn] → Sign-In & Security → Two-Factor Authentication → Get a Verification Code."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
                 }
-                TextField("Mã xác thực", text: $code)
             }
-            if let error = model.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            HStack {
-                Button("Đóng") { password = ""; code = ""; dismiss() }.disabled(model.busy)
-                Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
-                Button(needsCode ? "Xác nhận" : (choosingPhone ? "Gửi mã SMS" : "Đăng nhập")) {
-                    Task {
-                        let status = choosingPhone
-                            ? await model.requestSMS(email: email, phoneID: selectedPhoneID)
-                            : await model.login(email: email, password: password, code: code)
-                        if status == "choose_sms" {
-                            choosingPhone = true
-                            selectedPhoneID = model.trustedPhones.first?.id ?? -1
-                        }
-                        if status == "2fa_required" { needsCode = true; choosingPhone = false }
-                        if status == "authenticated" { password = ""; code = ""; dismiss() }
+            if awaitingCode {
+                TextField("Mã xác thực", text: $code).disabled(model.busy)
+            }
+            if choosingPhone || (needsCode && model.verificationMethod == "sms") {
+                smsResendButton
+            }
+            if let error = model.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(MacLoadlyTheme.danger).textSelection(.enabled)
+            }
+        }
+    }
+
+    private var loginActions: some View {
+        HStack {
+            Button {
+                password = ""
+                code = ""
+                dismiss()
+            } label: {
+                Label("Đóng", systemImage: "xmark")
+            }
+            .disabled(model.busy)
+            Spacer()
+            if model.busy { ProgressView().controlSize(.small) }
+            Button {
+                Task {
+                    let phoneID = choosingPhone ? selectedPhoneID : nil
+                    let status = await model.login(
+                        email: email, password: password, code: code, phoneID: phoneID)
+                    if status == "choose_sms" {
+                        smsResendAvailableAt = Date().addingTimeInterval(
+                            SecondFactor.initialSMSResendDelay)
+                        choosingPhone = true
+                        selectedPhoneID = model.trustedPhones.first?.id ?? -1
                     }
-                }.keyboardShortcut(.defaultAction).disabled(!acknowledged || model.busy || email.isEmpty || password.isEmpty || (needsCode && code.isEmpty) || (choosingPhone && selectedPhoneID < 0))
+                    if status == "2fa_required" {
+                        needsCode = true
+                        choosingPhone = false
+                    }
+                    if status == "authenticated" {
+                        password = ""
+                        code = ""
+                        dismiss()
+                    }
+                }
+            } label: {
+                Label(
+                    awaitingCode ? "Xác nhận" : "Đăng nhập",
+                    systemImage: awaitingCode ? "checkmark" : "arrow.right.circle")
             }
-        }.textFieldStyle(.roundedBorder).padding(24).frame(width: 500)
-            .interactiveDismissDisabled(model.busy)
-            .onDisappear { password = ""; code = "" }
+            .keyboardShortcut(.defaultAction)
+            .macLoadlyPrimaryButtonStyle()
+            .disabled(
+                !acknowledged || model.busy || email.isEmpty || password.isEmpty
+                    || (awaitingCode && code.isEmpty) || (choosingPhone && selectedPhoneID < 0))
+        }
+    }
+
+    private var smsResendButton: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let seconds = max(0, Int(ceil(smsResendAvailableAt.timeIntervalSince(context.date))))
+            Button {
+                let now = Date()
+                guard now >= smsResendAvailableAt else { return }
+                smsResendAvailableAt = now.addingTimeInterval(SecondFactor.smsResendDelay)
+                Task {
+                    guard
+                        await model.requestSMS(email: email, phoneID: selectedPhoneID)
+                            == "2fa_required"
+                    else { return }
+                    code = ""
+                    needsCode = true
+                    choosingPhone = false
+                }
+            } label: {
+                Label(
+                    seconds > 0 ? "Gửi lại mã (\(seconds) giây)" : "Gửi lại mã",
+                    systemImage: "arrow.clockwise")
+            }
+            .monospacedDigit()
+            .disabled(seconds > 0 || !acknowledged || model.busy || selectedPhoneID < 0)
+        }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    private(set) lazy var model = Model()
+    var openMainWindow: (() -> Void)?
+    private var statusItem: NSStatusItem?
+    private let dashboardPopover = NSPopover()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !Backend.isSmokeTest else { return }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = item.button else { return }
+        statusItem = item
+        let icon = NSImage(
+            systemSymbolName: MenuBarDashboard.symbolName, accessibilityDescription: "MacLoadly")
+        icon?.isTemplate = true
+        button.image = icon
+        button.toolTip = "MacLoadly"
+        button.target = self
+        button.action = #selector(toggleDashboard(_:))
+
+        dashboardPopover.behavior = .transient
+        dashboardPopover.animates = false
+        let dashboard = MenuBarDashboard(
+            model: model,
+            openMainWindow: { [weak self] in
+                self?.showMainWindow()
+            }, quit: { NSApp.terminate(nil) })
+        dashboardPopover.contentViewController = NSHostingController(rootView: dashboard)
+    }
+
+    @objc private func toggleDashboard(_ button: NSStatusBarButton) {
+        if dashboardPopover.isShown {
+            let window = dashboardPopover.contentViewController?.view.window
+            let isVisible = window?.isVisible == true && window?.isOnActiveSpace == true
+            dashboardPopover.close()
+            if isVisible { return }
+        }
+        guard button.window != nil, let view = dashboardPopover.contentViewController?.view else {
+            showMainWindow()
+            return
+        }
+        // The hosting view can still have a zero-sized frame on its first open.
+        dashboardPopover.contentSize = view.fittingSize
+        dashboardPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if !dashboardPopover.isShown {
+            showMainWindow()
+        }
+    }
+
+    private func showMainWindow() {
+        dashboardPopover.close()
+        NSApp.activate(ignoringOtherApps: true)
+        if let openMainWindow {
+            openMainWindow()
+        } else {
+            NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool)
+        -> Bool
+    {
         if !flag { sender.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil) }
         return true
     }
@@ -787,7 +1990,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main struct MacLoadlyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var model = Model()
     @Environment(\.openWindow) private var openWindow
     init() {
         if CommandLine.arguments.contains("--wifi-scan-smoke-test") {
@@ -811,7 +2013,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     let data = try await Backend.request(["action": "status"])
                     let status = try JSONDecoder().decode(Library.self, from: data)
-                    guard !status.account.signed_in, status.security.anisette_provider == "mac-ani.jkcoxson.com" else {
+                    guard !status.account.signed_in,
+                        status.security.anisette_provider == "mac-ani.jkcoxson.com"
+                    else {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }
                     print("Signed app and Swift backend smoke test passed")
@@ -824,13 +2028,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     var body: some Scene {
-        Window("MacLoadly", id: "main") { ContentView().environmentObject(model).disabled(Backend.isSmokeTest) }
-        MenuBarExtra("MacLoadly", systemImage: "arrow.triangle.2.circlepath") {
-            Text(model.busy ? "Đang xử lý…" : model.message)
-            Button("Mở MacLoadly") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
-            Button("Kiểm tra và gia hạn") { Task { await model.perform("tick") } }.disabled(model.busy)
-            Divider()
-            Button("Thoát MacLoadly") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Window("MacLoadly", id: "main") {
+            ContentView()
+                .environmentObject(delegate.model)
+                .disabled(Backend.isSmokeTest)
+                .onAppear {
+                    delegate.openMainWindow = { [openWindow] in openWindow(id: "main") }
+                }
         }
     }
 }

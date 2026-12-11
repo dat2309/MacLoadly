@@ -3,6 +3,23 @@ import Foundation
 import Security
 
 public enum IPASigner {
+    public enum Step: Equatable, Sendable {
+        case checkingSignature
+        case readingSource(IPAInspection.InspectionStep)
+        case checkingProfile
+        case extractingIPA(IPAInspection.ExtractionStep)
+        case configuringBundle
+        case embeddingProfile
+        case preparingEntitlements
+        case signingComponents
+        case signingComponent(name: String, completed: Int)
+        case signedComponents(Int)
+        case signingApp
+        case packagingIPA
+        case packagingEntries(completed: Int, total: Int)
+        case finalizingIPA
+    }
+
     public static var available: Bool {
         guard let library = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_LOCAL) else { return false }
         defer { dlclose(library) }
@@ -69,17 +86,22 @@ public enum IPASigner {
     }
 
     public static func sign(_ source: URL, to output: URL, assets: AppleProvisioning.Assets,
-                            intermediate: Data, options: Options, temporaryDirectory: URL) throws {
+                            intermediate: Data, options: Options, temporaryDirectory: URL,
+                            progress: ((Step) -> Void)? = nil) throws {
+        progress?(.checkingSignature)
         let signature = try CodeSignature(material: assets.material, intermediate: intermediate)
         try sign(source, to: output, profileData: assets.profile, signature: signature, options: options,
-                 override: nil, temporaryDirectory: temporaryDirectory)
+                 override: nil, temporaryDirectory: temporaryDirectory, progress: progress)
     }
 
     private static func sign(_ source: URL, to output: URL, profileData: Data, signature: CodeSignature,
-                             options: Options, override: [String: Any]?, temporaryDirectory: URL?) throws {
-        guard try IPAInspection.preview(source).encrypted != true else {
+                             options: Options, override: [String: Any]?, temporaryDirectory: URL?,
+                             progress: ((Step) -> Void)? = nil) throws {
+        let preview = try IPAInspection.preview(source) { progress?(.readingSource($0)) }
+        guard preview.encrypted != true else {
             throw EngineFailure("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại.")
         }
+        progress?(.checkingProfile)
         let profile = try IPAInspection.verifiedProfile(profileData)
         guard let expiry = profile["ExpirationDate"] as? Date, expiry > Date(),
               (profile["DeveloperCertificates"] as? [Data])?.contains(SecCertificateCopyData(signature.certificate) as Data) == true,
@@ -92,7 +114,8 @@ public enum IPASigner {
         let folder = parent.appendingPathComponent("MacLoadly-sign-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: folder) }
-        let app = try IPAInspection.extractApp(from: source, to: folder)
+        let app = try IPAInspection.extractApp(from: source, to: folder) { progress?(.extractingIPA($0)) }
+        progress?(.configuringBundle)
         let infoURL = app.appendingPathComponent("Info.plist")
         var info = try AppleAccount.dictionary(read(infoURL, limit: 2 * 1_048_576))
         guard let previous = info["CFBundleIdentifier"] as? String, !previous.isEmpty else { throw invalidBundle }
@@ -115,35 +138,54 @@ public enum IPASigner {
         if options.removeExtensions { try remove(["PlugIns", "Extensions"], from: app) }
         if options.removeWatch { try remove(["Watch", "WatchKit", "com.apple.WatchPlaceholder"], from: app) }
         try write(info, to: infoURL)
+        progress?(.embeddingProfile)
         try replaceProfile(profileData, in: app)
+        progress?(.preparingEntitlements)
         let entitlements = try personalized(override ?? standard, authorizedBy: standard, bundle: bundle, team: team)
+        var signedComponents = 0
         try signBundle(app, information: info, signature: signature, team: team, entitlements: entitlements,
-                       profile: profileData, profileEntitlements: standard, main: (previous, bundle))
-        try zip(folder, to: output, level: options.zipLevel)
+                       profile: profileData, profileEntitlements: standard, main: (previous, bundle),
+                       signedComponents: &signedComponents, isMainApp: true, progress: progress)
+        progress?(.packagingIPA)
+        try zip(folder, to: output, level: options.zipLevel, progress: progress)
     }
 
     private static func signBundle(_ bundle: URL, information: [String: Any], signature: CodeSignature, team: String,
                                    entitlements: [String: Any]?, profile: Data, profileEntitlements: [String: Any],
-                                   main: (previous: String, new: String)) throws {
+                                   main: (previous: String, new: String), signedComponents: inout Int,
+                                   isMainApp: Bool = false, progress: ((Step) -> Void)?) throws {
         guard let executable = information["CFBundleExecutable"] as? String, !executable.isEmpty,
               executable != ".", executable != "..", !executable.contains("/") else { throw invalidBundle }
-        let actual = bundle.appendingPathComponent(executable).resolvingSymlinksInPath()
-        guard actual.path.hasPrefix(bundle.path + "/"), try isMachO(actual) else { throw invalidBundle }
+        let resolvedBundle = bundle.resolvingSymlinksInPath()
+        let actual = resolvedBundle.appendingPathComponent(executable).resolvingSymlinksInPath()
+        guard actual.path.hasPrefix(resolvedBundle.path + "/"), try isMachO(actual) else { throw invalidBundle }
 
         try remove(["_CodeSignature", "CodeResources", "SC_Info"], from: bundle)
+        if isMainApp { progress?(.signingComponents) }
         try signChildren(of: bundle, except: actual, signature: signature, team: team, profile: profile,
-                         profileEntitlements: profileEntitlements, main: main)
-        try signature.sign(bundle, team: team, entitlements: entitlements)
+                         profileEntitlements: profileEntitlements, main: main, signedComponents: &signedComponents,
+                         progress: progress)
+        if isMainApp {
+            progress?(.signingApp)
+            try signature.sign(bundle, team: team, entitlements: entitlements)
+        } else {
+            try signComponent(bundle, signature: signature, team: team, entitlements: entitlements,
+                              signedComponents: &signedComponents, progress: progress)
+        }
     }
 
     private static func signChildren(of folder: URL, except executable: URL, signature: CodeSignature, team: String,
                                      profile: Data, profileEntitlements: [String: Any],
-                                     main: (previous: String, new: String)) throws {
+                                     main: (previous: String, new: String), signedComponents: inout Int,
+                                     progress: ((Step) -> Void)?) throws {
         for item in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [
             .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey
         ]) {
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
-            if values.isSymbolicLink == true || item.path == executable.path { continue }
+            if values.isSymbolicLink == true || (item.lastPathComponent == executable.lastPathComponent
+                && item.resolvingSymlinksInPath().path == executable.path) {
+                continue
+            }
             if values.isDirectory == true {
                 if let infoURL = infoFile(in: item), var child = try? AppleAccount.dictionary(read(infoURL, limit: 2 * 1_048_576)),
                    child["CFBundleExecutable"] is String {
@@ -163,23 +205,39 @@ public enum IPASigner {
                                                             bundle: identifier, team: team)
                     }
                     try signBundle(item, information: child, signature: signature, team: team, entitlements: childEntitlements,
-                                   profile: profile, profileEntitlements: profileEntitlements, main: main)
+                                   profile: profile, profileEntitlements: profileEntitlements, main: main,
+                                   signedComponents: &signedComponents, progress: progress)
                 } else {
                     try signChildren(of: item, except: executable, signature: signature, team: team, profile: profile,
-                                     profileEntitlements: profileEntitlements, main: main)
+                                     profileEntitlements: profileEntitlements, main: main,
+                                     signedComponents: &signedComponents, progress: progress)
                 }
             } else if values.isRegularFile == true, try isMachO(item) {
-                try signature.sign(item, team: team)
+                try signComponent(item, signature: signature, team: team, signedComponents: &signedComponents,
+                                  progress: progress)
             }
         }
     }
 
+    private static func signComponent(_ item: URL, signature: CodeSignature, team: String,
+                                      entitlements: [String: Any]? = nil, signedComponents: inout Int,
+                                      progress: ((Step) -> Void)?) throws {
+        if let progress {
+            let name = String(item.lastPathComponent.prefix(60)).components(separatedBy: .newlines).joined(separator: " ")
+            progress(.signingComponent(name: name, completed: signedComponents))
+        }
+        try signature.sign(item, team: team, entitlements: entitlements)
+        signedComponents += 1
+        progress?(.signedComponents(signedComponents))
+    }
+
     private static func infoFile(in bundle: URL) -> URL? {
         guard ["framework", "app", "appex", "bundle", "xpc"].contains(bundle.pathExtension.lowercased()) else { return nil }
+        let resolved = bundle.resolvingSymlinksInPath()
         return ["Info.plist", "Resources/Info.plist", "Contents/Info.plist"].map {
-            bundle.appendingPathComponent($0).resolvingSymlinksInPath()
+            resolved.appendingPathComponent($0).resolvingSymlinksInPath()
         }.first {
-            $0.path.hasPrefix(bundle.path + "/") && FileManager.default.isReadableFile(atPath: $0.path)
+            $0.path.hasPrefix(resolved.path + "/") && FileManager.default.isReadableFile(atPath: $0.path)
         }
     }
 
@@ -255,23 +313,53 @@ public enum IPASigner {
         return (1...64).contains(swapped ? count.byteSwapped : count)
     }
 
-    private static func zip(_ root: URL, to output: URL, level: Int) throws {
+    private static func zip(_ root: URL, to output: URL, level: Int, progress: ((Step) -> Void)?) throws {
         let temporary = output.deletingLastPathComponent().appendingPathComponent(".MacLoadly-\(UUID().uuidString).zip")
         defer { try? FileManager.default.removeItem(at: temporary) }
         let zip = Process()
         zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zip.arguments = ["-q", "-r", "-y", "-\(min(max(level, 0), 9))", temporary.path, "Payload"]
+        zip.arguments = [progress == nil ? "-q" : "-dc", "-r", "-y", "-\(min(max(level, 0), 9))", temporary.path, "Payload"]
         zip.currentDirectoryURL = root
         zip.environment = [:]
-        zip.standardOutput = FileHandle.nullDevice
+        let pipe = progress.map { _ in Pipe() }
+        if let pipe { zip.standardOutput = pipe } else { zip.standardOutput = FileHandle.nullDevice }
         zip.standardError = FileHandle.nullDevice
         try zip.run()
-        zip.waitUntilExit()
-        guard zip.terminationStatus == 0, rename(temporary.path, output.path) == 0 else {
-            throw EngineFailure("[E_SIGN] Không tạo được file IPA đã ký.")
+        if let pipe, let progress {
+            try? pipe.fileHandleForWriting.close()
+            let reader = pipe.fileHandleForReading
+            var lines = CommandOutputLines()
+            var lastPercent = -1
+            while let bytes = try? reader.read(upToCount: 16 * 1024), !bytes.isEmpty {
+                lines.consume(bytes) { line in
+                    guard let counts = zipCounts(in: line) else { return }
+                    let percent = Int(100 * Double(counts.completed) / Double(counts.total))
+                    guard percent > lastPercent else { return }
+                    lastPercent = percent
+                    progress(.packagingEntries(completed: counts.completed, total: counts.total))
+                }
+            }
+            try? reader.close()
         }
+        zip.waitUntilExit()
+        guard zip.terminationStatus == 0 else { throw invalidOutput }
+        progress?(.finalizingIPA)
+        guard rename(temporary.path, output.path) == 0 else { throw invalidOutput }
+    }
+
+    private static let zipCounter = try? NSRegularExpression(pattern: #"^\s*([0-9]+)\s*/\s*([0-9]+)\s+adding:"#)
+
+    private static func zipCounts(in line: String) -> (completed: Int, total: Int)? {
+        guard let match = zipCounter?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let completedRange = Range(match.range(at: 1), in: line),
+              let remainingRange = Range(match.range(at: 2), in: line),
+              let completed = Int(line[completedRange]), let remaining = Int(line[remainingRange]) else { return nil }
+        let (total, overflow) = completed.addingReportingOverflow(remaining)
+        guard !overflow, total > 0 else { return nil }
+        return (completed, total)
     }
 
     private static let invalidProfile = EngineFailure("[E_SIGN_PROFILE] Provisioning profile không khớp Bundle ID, team hoặc chứng chỉ ký.")
     private static let invalidBundle = EngineFailure("[E_SIGN_BUNDLE] Không đọc được cấu trúc app để ký IPA.")
+    private static let invalidOutput = EngineFailure("[E_SIGN] Không tạo được file IPA đã ký.")
 }

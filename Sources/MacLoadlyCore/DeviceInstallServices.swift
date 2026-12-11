@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct DeviceInstallFailure: LocalizedError {
@@ -22,6 +23,40 @@ public struct DeviceInstallFailure: LocalizedError {
     }
 }
 
+public enum DeviceInstallationStep: Equatable, Sendable {
+    case starting
+    case preparingStagingDirectory
+    case extractingPackage
+    case inspectingPackage
+    case waitingForInstallLock
+    case checkingRequirements
+    case verifyingApp
+    case creatingContainer
+    case installingApp
+    case registeringApp
+    case checkingInstalledApp
+    case applyingSandbox
+    case finishing
+
+    fileprivate init?(status: String?) {
+        switch status {
+        case "CreatingStagingDirectory": self = .preparingStagingDirectory
+        case "ExtractingPackage": self = .extractingPackage
+        case "InspectingPackage": self = .inspectingPackage
+        case "TakingInstallLock": self = .waitingForInstallLock
+        case "PreflightingApplication": self = .checkingRequirements
+        case "VerifyingApplication": self = .verifyingApp
+        case "CreatingContainer": self = .creatingContainer
+        case "InstallingApplication": self = .installingApp
+        case "RegisteringApplication": self = .registeringApp
+        case "PostflightingApplication": self = .checkingInstalledApp
+        case "SandboxingApplication": self = .applyingSandbox
+        case "GeneratingApplicationMap": self = .finishing
+        default: return nil
+        }
+    }
+}
+
 enum InstallationProxy {
     static func contains(_ bundleID: String, on socket: DeviceSocket) throws -> Bool {
         try socket.sendPlist(["Command": "Lookup", "ClientOptions": ["BundleIDs": [bundleID]]])
@@ -35,13 +70,22 @@ enum InstallationProxy {
         throw DeviceConnectionError.protocolError
     }
 
-    static func install(_ remotePath: String, on socket: DeviceSocket) throws {
+    static func install(_ remotePath: String, on socket: DeviceSocket,
+                        progress: ((DeviceInstallationStep, Int?) -> Void)? = nil) throws {
         try socket.setTimeout(180)
         try socket.sendPlist(["Command": "Install", "ClientOptions": [String: Any](), "PackagePath": remotePath])
+        var step = DeviceInstallationStep.starting
         for _ in 0..<4096 {
             let response = try socket.receivePlist()
             if response["Error"] != nil { throw DeviceInstallFailure(response: response) }
-            if response["Status"] as? String == "Complete" { return }
+            let status = response["Status"] as? String
+            if status == "Complete" { return }
+            if let progress {
+                let next = DeviceInstallationStep(status: status)
+                let percent = (response["PercentComplete"] as? Int).flatMap { (0...100).contains($0) ? $0 : nil }
+                if let next { step = next }
+                if next != nil || percent != nil { progress(step, percent) }
+            }
         }
         throw DeviceConnectionError.protocolError
     }
@@ -55,7 +99,7 @@ final class AFC {
 
     init(_ socket: DeviceSocket) { self.socket = socket }
 
-    func stage(_ source: URL, at remote: String) throws {
+    func stage(_ source: URL, at remote: String, progress: ((Int64, Int64) -> Void)? = nil) throws {
         try socket.setTimeout(45)
         do { _ = try packet(.mkdir, path(Self.staging)) }
         catch let error as Failure where error.code == 16 {}
@@ -65,8 +109,16 @@ final class AFC {
         defer { try? input.close() }
         var completed = false
         defer { if !completed { _ = try? packet(.close, opened) } }
+        var fileInfo = stat()
+        let totalBytes = progress != nil && fstat(input.fileDescriptor, &fileInfo) == 0 ? fileInfo.st_size : 0
+        var sentBytes: Int64 = 0
+        if totalBytes > 0 { progress?(sentBytes, totalBytes) }
         while let bytes = try input.read(upToCount: 1024 * 1024), !bytes.isEmpty {
             _ = try packet(.write, opened, following: bytes)
+            if totalBytes > 0 {
+                sentBytes += Int64(bytes.count)
+                progress?(sentBytes, totalBytes)
+            }
         }
         _ = try packet(.close, opened)
         completed = true

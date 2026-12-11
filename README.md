@@ -12,9 +12,9 @@ Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme 
 
 1. Cắm iPhone, mở khóa và chọn **Trust This Computer** khi Finder hoặc iPhone hỏi.
 2. Bật **Developer Mode** nếu iOS yêu cầu.
-3. Đăng nhập Apple trong MacLoadly nếu cần ký lại IPA. MacLoadly tự mở phiên đã lưu khi khởi động. Apple có thể yêu cầu đăng nhập lại khi phiên hết hạn.
-4. Chọn thiết bị, bấm **Thêm IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn.
-5. Bật **Tự gia hạn mỗi 24 giờ**. Có thể bật **Mở MacLoadly khi đăng nhập Mac** trong phần cài đặt.
+3. Mở **Tài khoản Apple** để đăng nhập nếu cần ký lại IPA. MacLoadly tự mở phiên đã lưu khi khởi động. Apple có thể yêu cầu đăng nhập lại khi phiên hết hạn.
+4. Trong **Cài IPA**, chọn thiết bị, bấm **Chọn IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn. Xem hạn ký trong **App đã quản lý**.
+5. Trong **Cài đặt**, bật **Tự gia hạn khi iPhone kết nối**. Chọn **Bật bảng điều khiển khi khởi động** nếu muốn MacLoadly tự mở khi đăng nhập macOS.
 
 ### Kết nối Wi-Fi
 
@@ -26,7 +26,7 @@ App dò qua usbmuxd và Bonjour. Khi usbmuxd chưa liệt kê thiết bị, MacL
 
 - Khi ký lại, app dùng team Apple đang đăng nhập để đăng ký thiết bị, tạo App ID, lấy chứng chỉ và provisioning profile. Có thể nhập chứng chỉ P12 xuất từ Xcode nếu Apple liệt kê chứng chỉ đó trong team. Ký lại yêu cầu IPA chưa mã hóa FairPlay.
 - Chế độ **Dùng chữ ký có sẵn** kiểm tra provisioning profile còn hạn và có UDID thiết bị. Có thể thêm theo dõi app đã cài nếu Bundle ID của IPA khớp app trên thiết bị.
-- MacLoadly kiểm tra gia hạn khi mở app, khi Mac thức dậy và mỗi 5 phút. App được ký lại sau 24 giờ hoặc khi profile còn dưới 24 giờ nếu iPhone đang kết nối. **Gia hạn** thủ công bỏ qua thời gian chờ thử lại.
+- MacLoadly kiểm tra gia hạn khi mở app, khi Mac thức dậy và theo chu kỳ đặt trong **Cài đặt**, mặc định 30 phút. App bật **Tự gia hạn** được gia hạn khi còn dưới 72 giờ và iPhone đã kết nối. **Gia hạn** thủ công bỏ qua ngưỡng 72 giờ và thời gian chờ thử lại.
 - Gia hạn sử dụng IPA nguồn đã lưu, Bundle ID và team cũ. Chỉ ghi nhận thành công nếu thiết bị báo cài xong và profile mới có hạn xa hơn.
 - Đóng cửa sổ vẫn tiếp tục kiểm tra trong menu bar. Chọn **Thoát MacLoadly** sẽ dừng kiểm tra cho đến khi mở lại. Xóa mục khỏi thư viện chỉ dừng theo dõi.
 - Quyền ký, số lượng app, tuổi thọ profile và entitlement phụ thuộc tài khoản Apple. Cài, mở app và gia hạn trên iPhone thật cần được xác minh với tài khoản dùng để ký.

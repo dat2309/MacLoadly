@@ -2,6 +2,185 @@ import CryptoKit
 import Foundation
 import MacLoadlyCore
 
+struct RenewalProgress: Equatable, Sendable {
+    enum Stage: Equatable, Sendable {
+        case checkingDevice
+        case readingIPA(IPAInspection.InspectionStep)
+        case checkingCompatibility
+        case preparingDevice
+        case provisioning(AppleProvisioning.Step)
+        case checkingNewExpiry
+        case retiringPreviousProfile
+        case signing(IPASigner.Step)
+        case installing
+        case openingInstallServices
+        case coreDevice(CoreDeviceTransport.InstallStep)
+        case transferring(Int)
+        case confirmingInstall(DeviceInstallationStep, Int?)
+        case cleaningStagedIPA
+        case recordingInstallation
+        case saving
+        case completed
+        case failed
+
+        var label: String { display.label }
+        var percent: Int { display.percent }
+
+        var installationErrorCode: String? {
+            switch self {
+            case .readingIPA, .checkingCompatibility: return "READ_IPA"
+            case .preparingDevice: return "DEVICE"
+            case .provisioning, .checkingNewExpiry, .retiringPreviousProfile: return "PROVISION"
+            case .signing: return "SIGN"
+            case .installing: return "INSTALL"
+            default: return nil
+            }
+        }
+
+        private var display: (label: String, percent: Int) {
+            switch self {
+            case .checkingDevice: return ("Đang kiểm tra kết nối iPhone…", 0)
+            case .readingIPA(let step): return Self.inspectionDisplay(step, from: 10, to: 17)
+            case .checkingCompatibility: return ("Đang kiểm tra IPA có phù hợp với thiết bị…", 18)
+            case .preparingDevice: return ("Đang chuẩn bị iPhone…", 20)
+            case .provisioning(let step):
+                switch step {
+                case .selectingAccount: return ("Đang xác định tài khoản ký…", 30)
+                case .checkingTeam: return ("Đang kiểm tra team với Apple…", 32)
+                case .checkingCertificates: return ("Đang lấy danh sách chứng chỉ từ Apple…", 34)
+                case .validatingSigningIdentity: return ("Đang đối chiếu khóa ký với chứng chỉ…", 35)
+                case .generatingSigningKey: return ("Đang tạo khóa ký và yêu cầu cấp chứng chỉ…", 35)
+                case .requestingCertificate: return ("Đang xin chứng chỉ phát triển…", 36)
+                case .checkingIssuedCertificate: return ("Đang kiểm tra chứng chỉ vừa cấp…", 37)
+                case .checkingRegisteredDevice: return ("Đang kiểm tra iPhone đã đăng ký…", 38)
+                case .registeringDevice: return ("Đang đăng ký iPhone với Apple…", 40)
+                case .checkingAppID: return ("Đang tra cứu App ID…", 42)
+                case .registeringAppID: return ("Đang đăng ký App ID…", 44)
+                case .downloadingProfile: return ("Đang tải profile từ Apple…", 46)
+                case .downloadingReplacementProfile: return ("Đang xin lại profile từ Apple…", 46)
+                case .verifyingProfile: return ("Đang xác minh profile…", 48)
+                case .matchingProfile: return ("Đang đối chiếu profile với iPhone và chứng chỉ…", 48)
+                }
+            case .checkingNewExpiry: return ("Đang đối chiếu thời hạn mới…", 49)
+            case .retiringPreviousProfile: return ("Đang dọn profile cũ trên iPhone…", 49)
+            case .signing(let step):
+                switch step {
+                case .checkingSignature: return ("Đang kiểm tra điều kiện ký IPA…", 50)
+                case .readingSource(let inspection): return Self.inspectionDisplay(inspection, from: 50, to: 52)
+                case .checkingProfile: return ("Đang kiểm tra profile và chứng chỉ trước khi ký…", 52)
+                case .extractingIPA(let extraction): return Self.extractionDisplay(extraction, from: 53, to: 56)
+                case .configuringBundle: return ("Đang cập nhật thông tin app…", 57)
+                case .embeddingProfile: return ("Đang gắn profile vào app…", 58)
+                case .preparingEntitlements: return ("Đang chuẩn bị các quyền ký của app…", 59)
+                case .signingComponents: return ("Đang ký framework và các thành phần của app…", 60)
+                case .signingComponent(let name, let completed):
+                    return ("Đang ký \(name) · Đã ký \(completed) thành phần", 61)
+                case .signedComponents(let completed):
+                    return ("Đã ký \(completed) thành phần", 62)
+                case .signingApp: return ("Đang ký app chính…", 64)
+                case .packagingIPA: return ("Đang đóng gói IPA đã ký…", 66)
+                case .packagingEntries(let completed, let total):
+                    let percent = 66 + Int(2 * Double(completed) / Double(total))
+                    return ("Đang nén IPA · \(completed)/\(total) mục", percent)
+                case .finalizingIPA: return ("Đang lưu IPA đã ký…", 69)
+                }
+            case .installing: return ("Đang chuẩn bị cài lên iPhone…", 70)
+            case .openingInstallServices: return ("Đang mở dịch vụ cài đặt trên iPhone…", 71)
+            case .coreDevice(let step):
+                switch step {
+                case .preparingDevice: return ("Đang kiểm tra iPhone qua Xcode…", 70)
+                case .extractingApp(let extraction): return Self.extractionDisplay(extraction, from: 72, to: 75)
+                case .installingApp: return ("Xcode đang xử lý cài đặt…", 76)
+                case .connectedToDevice: return ("Xcode đã thiết lập kết nối với iPhone…", 77)
+                case .enablingDeveloperServices: return ("Xcode đang mở dịch vụ phát triển trên iPhone…", 79)
+                case .waitingForDevice: return ("Đang chờ Xcode chuyển và cài app lên iPhone…", 83)
+                case .checkingResult: return ("Đang kiểm tra kết quả cài từ Xcode…", 96)
+                case .cleaningUp: return ("Đang dọn gói cài tạm trên Mac…", 97)
+                }
+            case .transferring(let transferred):
+                return ("Đang gửi IPA lên iPhone · \(transferred)% tệp", 72)
+            case .confirmingInstall(let step, let devicePercent):
+                let (label, estimate) = Self.deviceInstallDisplay(step)
+                return (devicePercent.map { "\(label) · \($0)% bước cài" } ?? label, estimate)
+            case .cleaningStagedIPA: return ("Đang dọn IPA tạm trên iPhone…", 97)
+            case .recordingInstallation: return ("Đang cập nhật bản ghi app đã cài…", 97)
+            case .saving: return ("Đang lưu hạn mới…", 98)
+            case .completed: return ("Đã gia hạn", 100)
+            case .failed: return ("Gia hạn chưa hoàn tất", 0)
+            }
+        }
+
+        private static func inspectionDisplay(
+            _ step: IPAInspection.InspectionStep, from start: Int, to end: Int
+        ) -> (label: String, percent: Int) {
+            let detail: (label: String, weight: Int)
+            switch step {
+            case .scanningFiles(let count):
+                detail = (count == 0 ? "Đang quét cấu trúc IPA…" : "Đang quét IPA · \(count) tệp", 0)
+            case .readingAppInfo: detail = ("Đang đọc thông tin app trong IPA…", 2)
+            case .locatingExecutableAndIcons: detail = ("Đang tìm tệp thực thi và icon trong IPA…", 3)
+            case .checkingEncryption: detail = ("Đang kiểm tra mã hóa của tệp thực thi…", 4)
+            case .readingIcon: detail = ("Đang đọc icon của app…", 5)
+            case .preparingPreview: detail = ("Đang chuẩn bị thông tin gói IPA…", 7)
+            }
+            return (detail.label, start + (end - start) * detail.weight / 7)
+        }
+
+        private static func deviceInstallDisplay(_ step: DeviceInstallationStep) -> (String, Int) {
+            switch step {
+            case .starting: return ("iPhone đang chuẩn bị cài đặt…", 90)
+            case .preparingStagingDirectory: return ("iPhone đang chuẩn bị thư mục cài đặt…", 90)
+            case .extractingPackage: return ("iPhone đang giải nén gói cài…", 91)
+            case .inspectingPackage: return ("iPhone đang kiểm tra gói cài…", 92)
+            case .waitingForInstallLock: return ("iPhone đang chờ lượt cài đặt…", 92)
+            case .checkingRequirements: return ("iPhone đang kiểm tra điều kiện cài app…", 92)
+            case .verifyingApp: return ("iPhone đang xác minh chữ ký app…", 93)
+            case .creatingContainer: return ("iPhone đang chuẩn bị vùng dữ liệu app…", 94)
+            case .installingApp: return ("iPhone đang cài app…", 95)
+            case .registeringApp: return ("iPhone đang đăng ký app đã cài…", 96)
+            case .checkingInstalledApp: return ("iPhone đang kiểm tra app sau khi cài…", 96)
+            case .applyingSandbox: return ("iPhone đang thiết lập vùng cách ly cho app…", 96)
+            case .finishing: return ("iPhone đang hoàn tất cài đặt…", 97)
+            }
+        }
+
+        private static func extractionDisplay(
+            _ step: IPAInspection.ExtractionStep, from start: Int, to end: Int
+        ) -> (label: String, percent: Int) {
+            switch step {
+            case .scanningArchive:
+                return ("Đang đọc danh sách mục trong IPA…", start)
+            case .extractingEntries(let completed, let total):
+                let percent = start + Int(Double(end - start) * Double(completed) / Double(total))
+                return ("Đang giải nén IPA · \(completed)/\(total) mục", percent)
+            case .validatingFiles:
+                return ("Đang kiểm tra các mục đã giải nén…", end)
+            }
+        }
+    }
+
+    let appID: String
+    let stage: Stage
+    let percent: Int
+
+    static func transferFraction(sent: Int64, total: Int64) -> Double {
+        guard total > 0 else { return 0 }
+        return Double(min(max(sent, 0), total)) / Double(total)
+    }
+
+    static func transferPercent(sent: Int64, total: Int64) -> Int {
+        let start = Stage.transferring(0).percent
+        let fraction = transferFraction(sent: sent, total: total)
+        return start + Int(fraction * Double(Stage.confirmingInstall(.starting, nil).percent - start))
+    }
+
+    static func deviceInstallPercent(_ percent: Int) -> Int {
+        let start = Stage.confirmingInstall(.starting, nil).percent
+        let end = Stage.confirmingInstall(.finishing, nil).percent
+        return start + (end - start) * min(max(percent, 0), 100) / 100
+    }
+}
+
 final class NativeBackend {
     private let root: URL
     private let store: LibraryStore
@@ -26,24 +205,38 @@ final class NativeBackend {
         provisioning = AppleProvisioning(account: account)
     }
 
-    func run(_ fields: [String: Any]) async throws -> [String: Any] {
+    func run(_ fields: [String: Any], renewalProgress: ((RenewalProgress) -> Void)? = nil) async throws -> [String: Any] {
         let action = fields["action"] as? String ?? "status"
-        if action == "devices" { return await devices() }
+        if action == "devices" {
+            let report = await scanDevices()
+            var reply = deviceFields(report)
+            if !report.devices.isEmpty, var state = try? store.readLocked(),
+               rememberDeviceNames(from: report, in: &state) {
+                reply["apps"] = state["apps"]
+            }
+            return reply
+        }
+        let phoneID = (fields["phone_id"] as? Int).flatMap { UInt32(exactly: $0) }
         var state = try store.readLocked()
         switch action {
         case "status": break
         case "login":
             return try await account.login(email: fields["email"] as? String ?? "",
-                                           password: fields["password"] as? String ?? "", code: fields["code"] as? String)
+                                           password: fields["password"] as? String ?? "", code: fields["code"] as? String,
+                                           phoneID: phoneID)
         case "request_sms":
-            let phoneID = (fields["phone_id"] as? Int).flatMap { UInt32(exactly: $0) }
             return try await account.sendSMS(email: fields["email"] as? String ?? "", phoneID: phoneID)
         case "list_certificates", "revoke_certificate":
             let keys = ["email", "team", "serial", "fingerprint"]
             let selection = fields.filter { keys.contains($0.key) }.compactMapValues { $0 as? String }
-            return try await account.certificates(selection: action == "revoke_certificate" ? selection : nil)
+            return try await account.certificates(selection: action == "revoke_certificate" ? selection : nil,
+                                                  forceReload: fields["force_reload"] as? Bool == true)
         case "logout":
-            account.logout()
+            try account.logout()
+        case "select_account":
+            try account.select(email: fields["email"] as? String ?? "")
+        case "refresh_accounts":
+            try await account.refreshSavedAccounts(onlyMissing: fields["only_missing"] as? Bool == true)
         case "import_xcode_identity":
             guard let path = fields["p12"] as? String, let password = fields["password"] as? String else {
                 throw EngineFailure("[E_XCODE_P12] Chọn file .p12 và nhập mật khẩu.")
@@ -54,13 +247,15 @@ final class NativeBackend {
         case "install_signed", "install":
             try await install(fields, signed: action == "install_signed", in: &state)
         case "tick", "refresh":
-            try await renew(&state, force: action == "refresh", selected: fields["id"] as? String)
+            try await renew(&state, force: action == "refresh", selected: fields["id"] as? String, progress: renewalProgress)
         case "doctor":
             return await diagnostics()
         default:
             throw EngineFailure("Thao tác MacLoadly không hợp lệ.")
         }
-        return try await snapshot(state)
+        let report = await scanDevices()
+        rememberDeviceNames(from: report, in: &state)
+        return try snapshot(state, devices: report)
     }
 
     private func scanDevices() async -> NativeDeviceTransport.Scan {
@@ -70,11 +265,19 @@ final class NativeBackend {
         return report
     }
 
-    private func devices() async -> [String: Any] {
-        let report = await scanDevices()
+    private func deviceFields(_ report: NativeDeviceTransport.Scan) -> [String: Any] {
         return ["devices": report.devices.map {
             ["udid": $0.udid, "name": $0.name, "connection": $0.connection, "ready": $0.ready]
         }, "device_error": report.warning]
+    }
+
+    @discardableResult
+    private func rememberDeviceNames(from report: NativeDeviceTransport.Scan, in state: inout [String: Any]) -> Bool {
+        var names: [String: String] = [:]
+        for device in report.devices {
+            names[RenewalPolicy.deviceKey(device.udid)] = ManagedApp.knownDeviceName(device.name)
+        }
+        return (try? store.rememberDeviceNames(names, in: &state)) ?? false
     }
 
     private func selectedDevice(_ udid: String) async throws -> NativeDeviceTransport.Device {
@@ -85,11 +288,12 @@ final class NativeBackend {
         return device
     }
 
-    private func snapshot(_ state: [String: Any]) async throws -> [String: Any] {
-        var reply = state.merging(await devices()) { _, updated in updated }
+    private func snapshot(_ state: [String: Any], devices: NativeDeviceTransport.Scan) throws -> [String: Any] {
+        var reply = state.merging(deviceFields(devices)) { _, updated in updated }
         let email = try account.activeEmail()
         reply["account"] = ["signed_in": email != nil, "email": email ?? "",
                             "xcode_identity": SigningIdentity.hasImported(email: email, vault: vault)]
+        reply["accounts"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(account.savedAccounts()))
         reply["security"] = ["anisette_provider": AppleNetwork.anisetteHost]
         return reply
     }
@@ -102,7 +306,8 @@ final class NativeBackend {
         guard try transport.isInstalled(bundle, on: device) else {
             throw EngineFailure("[E_TRACK_NOT_INSTALLED] Không tìm thấy app có Bundle ID này trên iPhone đã chọn.")
         }
-        try recordSigned(udid: udid, bundle: bundle, name: info.display_name, expiry: nil, adopted: true, in: &state)
+        try recordSigned(device: device, bundle: bundle, name: info.display_name, expiry: nil,
+                         teamID: nil, icon: info.icon, adopted: true, in: &state)
     }
 
     private func install(_ fields: [String: Any], signed: Bool, in state: inout [String: Any]) async throws {
@@ -120,15 +325,17 @@ final class NativeBackend {
                 phase = "INSTALL"
                 try transport.install(staged, on: device)
                 phase = "SAVE_RECORD"
-                try recordSigned(udid: udid, bundle: info.bundle_id, name: info.display_name,
-                                 expiry: info.expires_at, adopted: false, in: &state)
+                try recordSigned(device: device, bundle: info.bundle_id, name: info.display_name,
+                                 expiry: info.expires_at, teamID: info.team_id, icon: info.icon, adopted: false, in: &state)
                 return
             }
             phase = "CACHE_IPA"
             let cached = try IPAStage.cache(source, in: root.appendingPathComponent("IPAs", isDirectory: true))
             phase = "DEVICE"
             let device = try await selectedDevice(udid)
-            let entry = try await provisionAndInstall(cached, on: device, oldRecord: nil) { phase = $0 }
+            let entry = try await provisionAndInstall(cached, on: device, oldRecord: nil) {
+                if let code = $0.installationErrorCode { phase = code }
+            }
             phase = "SAVE_RECORD"
             try upsert(entry, adopted: false, in: &state)
         } catch {
@@ -142,7 +349,8 @@ final class NativeBackend {
         }
     }
 
-    private func renew(_ state: inout [String: Any], force: Bool, selected: String?) async throws {
+    private func renew(_ state: inout [String: Any], force: Bool, selected: String?,
+                       progress: ((RenewalProgress) -> Void)?) async throws {
         var apps = state["apps"] as? [[String: Any]] ?? []
         let renewable = apps.indices.filter { apps[$0]["signed_only"] as? Bool != true }
         guard !renewable.isEmpty, force || state["automatic"] as? Bool == true else { return }
@@ -150,37 +358,76 @@ final class NativeBackend {
             if force { throw EngineFailure("[E_AUTH_REQUIRED] Đăng nhập Apple để tiếp tục gia hạn.") }
             return
         }
+        if let selected, renewable.contains(where: { apps[$0]["id"] as? String == selected }) {
+            progress?(RenewalProgress(appID: selected, stage: .checkingDevice, percent: RenewalProgress.Stage.checkingDevice.percent))
+        }
         let connected = await scanDevices().devices.filter(\.ready).map(\.udid)
         for index in renewable {
             var entry = apps[index]
-            if let selected, !selected.isEmpty, entry["id"] as? String != selected { continue }
-            let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: JSONSerialization.data(withJSONObject: entry))
-            guard try RenewalPolicy.isEligible(record, connected: connected, force: force) else { continue }
+            let id = entry["id"] as? String
+            if let selected, !selected.isEmpty, id != selected { continue }
+            var previous: RenewalProgress?
+            func report(_ stage: RenewalProgress.Stage, percent: Int? = nil) {
+                guard let id, let progress else { return }
+                let update = RenewalProgress(
+                    appID: id, stage: stage, percent: max(previous?.percent ?? 0, percent ?? stage.percent))
+                guard update != previous else { return }
+                previous = update
+                progress(update)
+            }
+
+            let installProgress: ((NativeDeviceTransport.InstallProgress) -> Void)? = progress.map { _ in
+                { update in
+                    switch update {
+                    case .openingInstallServices:
+                        report(.openingInstallServices)
+                    case .transferring(let sent, let total):
+                        let transferred = Int(100 * RenewalProgress.transferFraction(sent: sent, total: total))
+                        report(.transferring(transferred), percent: RenewalProgress.transferPercent(sent: sent, total: total))
+                    case .deviceInstall(let step, let percent):
+                        report(.confirmingInstall(step, percent), percent: percent.map(RenewalProgress.deviceInstallPercent))
+                    case .cleaningStagedIPA:
+                        report(.cleaningStagedIPA)
+                    case .coreDevice(let step):
+                        report(.coreDevice(step))
+                    }
+                }
+            }
+            let finished: RenewalProgress.Stage
             do {
+                let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: JSONSerialization.data(withJSONObject: entry))
+                guard try RenewalPolicy.isEligible(record, connected: connected, force: force) else { continue }
                 let (source, udid) = try Self.selection(["ipa": entry["source_ipa"] as Any, "udid": entry["udid"] as Any])
                 let device = try await selectedDevice(udid)
-                let latest = try await provisionAndInstall(source, on: device, oldRecord: entry) { _ in }
+                let latest = try await provisionAndInstall(
+                    source, on: device, oldRecord: entry, installProgress: installProgress
+                ) { report($0) }
+                report(.saving)
                 entry.merge(latest.filter { $0.key != "id" && $0.key != "enabled" && $0.key != "last_success" }) { _, new in new }
                 entry["last_success"] = Self.timestamp()
                 entry["last_error"] = ""
                 entry["retry_after"] = NSNull()
                 entry["failures"] = 0
+                finished = .completed
             } catch {
                 let failures = min(max(entry["failures"] as? Int ?? 0, 0), Int.max - 1) + 1
                 entry["last_error"] = Self.safe(error)
                 entry["failures"] = failures
                 entry["retry_after"] = RenewalPolicy.retryAfter(failures: failures)
+                finished = .failed
             }
             apps[index] = entry
             state["apps"] = apps
             try store.saveLocked(state)
+            report(finished)
         }
     }
 
     private func provisionAndInstall(_ source: URL, on device: NativeDeviceTransport.Device, oldRecord: [String: Any]?,
-                                     phase: (String) -> Void) async throws -> [String: Any] {
-        phase("READ_IPA")
-        let preview = try IPAInspection.preview(source)
+                                     installProgress: ((NativeDeviceTransport.InstallProgress) -> Void)? = nil,
+                                     phase: @escaping (RenewalProgress.Stage) -> Void) async throws -> [String: Any] {
+        let preview = try IPAInspection.preview(source) { phase(.readingIPA($0)) }
+        phase(.checkingCompatibility)
         let original = try Self.bundle(preview.bundle_id)
         if preview.encrypted == true { throw EngineFailure("[E_IPA_ENCRYPTED] IPA bị mã hóa FairPlay, không thể ký lại.") }
         let platformByDevice = ["iphone": "ios", "ipad": "ios", "ipod": "ios", "appletv": "tvos",
@@ -189,7 +436,7 @@ final class NativeBackend {
            let actual = platformByDevice[kind], actual != platform {
             throw EngineFailure("[E_IPA_PLATFORM] IPA được build cho nền tảng khác với thiết bị đã chọn.")
         }
-        phase("DEVICE")
+        phase(.preparingDevice)
         try transport.prepare(device)
         let options = oldRecord?["options"] as? [String: Any] ?? [:]
         let displayName = options["display_name"] as? String
@@ -202,40 +449,47 @@ final class NativeBackend {
         defer { try? FileManager.default.removeItem(at: folder) }
         let output = folder.appendingPathComponent("signed.ipa")
         let issuer = try Data(contentsOf: intermediate)
-        phase("PROVISION")
         var assets = try await provisioning.prepare(bundleID: original, explicitBundleID: oldRecord?["bundle_id"] as? String,
-                                                     expectedTeam: oldRecord?["team_id"] as? String, udid: device.udid,
-                                                     deviceName: device.name, appName: name)
+                                                     expectedTeam: oldRecord?["team_id"] as? String,
+                                                     expectedAccount: oldRecord?["signing_account"] as? String, udid: device.udid,
+                                                     deviceName: device.name, appName: name) { phase(.provisioning($0)) }
         let expiryFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         let oldExpiry = oldRecord?["expires_at"] as? String
+        phase(.checkingNewExpiry)
         try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
+        let signingProgress: ((IPASigner.Step) -> Void)? = installProgress.map { _ in
+            { step in phase(.signing(step)) }
+        }
         for attempt in 0...2 {
-            phase("SIGN")
+            phase(.signing(.checkingSignature))
             try IPASigner.sign(source, to: output, assets: assets, intermediate: issuer,
                                options: .init(bundleID: assets.bundleID, displayName: displayName, bundleVersion: version,
                                               removeExtensions: removeExtensions, removeUISupportedDevices: removeUISupportedDevices,
                                               enableFileSharing: share, zipLevel: device.usesCoreDevice ? 1 : 6),
-                               temporaryDirectory: folder)
-            phase("INSTALL")
+                               temporaryDirectory: folder, progress: signingProgress)
+            phase(.installing)
             do {
-                try transport.install(output, on: device)
+                try transport.install(output, on: device, progress: installProgress)
                 break
             } catch let failure as DeviceInstallFailure where failure.isVerificationFailure && attempt < 2 {
                 let old = assets
-                phase("PROVISION")
-                assets = try await provisioning.refreshProfile(old, udid: device.udid)
+                assets = try await provisioning.refreshProfile(old, udid: device.udid) { phase(.provisioning($0)) }
+                phase(.checkingNewExpiry)
                 try RenewalPolicy.checkExpiration(old: oldExpiry, new: expiryFormat.format(assets.expires))
                 if !old.importedIdentity, let profileID = old.profileID,
                    profileID.caseInsensitiveCompare(assets.profileID ?? "") != .orderedSame {
+                    phase(.retiringPreviousProfile)
                     transport.retireProfile(profileID, on: device)
                 }
             }
         }
+        phase(.recordingInstallation)
         let installed = Self.timestamp()
         var record: [String: Any] = [
             "id": Self.id(udid: device.udid, bundleID: assets.bundleID), "enabled": true,
             "status": "installed", "name": name, "bundle_id": assets.bundleID, "udid": device.udid,
-            "team_id": assets.team, "source_ipa": source.resolvingSymlinksInPath().path,
+            "team_id": assets.team, "signing_account": EngineVault.accountSlug(assets.email),
+            "source_ipa": source.resolvingSymlinksInPath().path,
             "installed_at": installed, "last_success": installed, "last_error": "",
             "expires_at": expiryFormat.format(assets.expires),
             "options": oldRecord?["options"] ?? [
@@ -244,16 +498,20 @@ final class NativeBackend {
                 "remove_uisd": removeUISupportedDevices, "enable_file_sharing": share
             ]
         ]
-        if let icon = preview.icon { record["icon"] = "data:image/png;base64," + icon.base64EncodedString() }
+        record["device_name"] = ManagedApp.knownDeviceName(device.name)
+        record["icon"] = ManagedApp.encodedIcon(preview.icon)
         return record
     }
 
-    private func recordSigned(udid: String, bundle: String, name: String?, expiry: String?, adopted: Bool,
-                              in state: inout [String: Any]) throws {
-        let entry: [String: Any] = ["udid": udid, "bundle_id": bundle, "name": name as Any? ?? NSNull(),
+    private func recordSigned(device: NativeDeviceTransport.Device, bundle: String, name: String?, expiry: String?,
+                              teamID: String?, icon: Data?, adopted: Bool, in state: inout [String: Any]) throws {
+        var entry: [String: Any] = ["udid": device.udid, "bundle_id": bundle, "name": name as Any? ?? NSNull(),
+                                    "team_id": teamID as Any? ?? NSNull(),
                                     "enabled": false, "signed_only": true, "expires_at": expiry as Any? ?? NSNull(),
                                     "last_success": adopted ? NSNull() : Self.timestamp() as Any,
-                                    "id": Self.id(udid: udid, bundleID: bundle)]
+                                    "id": Self.id(udid: device.udid, bundleID: bundle)]
+        entry["device_name"] = ManagedApp.knownDeviceName(device.name)
+        entry["icon"] = ManagedApp.encodedIcon(icon)
         try upsert(entry, adopted: adopted, in: &state)
     }
 
@@ -270,6 +528,8 @@ final class NativeBackend {
         if adopted, existing != nil { return }
         var updated = entry
         if let previousID = existing?["id"] { updated["id"] = previousID }
+        if updated["device_name"] == nil { updated["device_name"] = existing?["device_name"] }
+        if updated["icon"] == nil { updated["icon"] = existing?["icon"] }
         apps.removeAll(where: matches)
         apps.append(updated)
         state["apps"] = apps
@@ -278,14 +538,41 @@ final class NativeBackend {
 
     private func diagnostics() async -> [String: Any] {
         let report = await scanDevices()
-        let sign = IPASigner.available && FileManager.default.isReadableFile(atPath: intermediate.path)
+        let sessionIssue: String?
+        do {
+            try account.validateStoredSession()
+            sessionIssue = nil
+        } catch {
+            sessionIssue = error.localizedDescription
+        }
+        let signingIssue: String?
+        if !IPASigner.available {
+            signingIssue = "Security.framework trên máy này thiếu chức năng ký IPA cần thiết."
+        } else if !FileManager.default.isReadableFile(atPath: intermediate.path) {
+            signingIssue = "Không đọc được chứng chỉ Apple WWDR đi kèm MacLoadly."
+        } else {
+            signingIssue = nil
+        }
         let ca = FileManager.default.isReadableFile(atPath: caBundle.path)
+        let readyCount = report.devices.filter(\.ready).count
+        let deviceMessage: String
+        if !report.warning.isEmpty {
+            deviceMessage = report.warning
+        } else if readyCount > 0 {
+            deviceMessage = "Có \(readyCount)/\(report.devices.count) thiết bị sẵn sàng qua USB/Wi-Fi."
+        } else if report.devices.isEmpty {
+            deviceMessage = "Chưa tìm thấy iPhone hoặc iPad qua USB/Wi-Fi."
+        } else {
+            deviceMessage = "Tìm thấy \(report.devices.count) thiết bị. Hãy mở khóa thiết bị và kiểm tra ghép đôi."
+        }
         return ["checks": [
-            ["name": "Phiên Apple", "status": "ok", "message": "Phiên được mã hóa bằng khóa lưu cục bộ."],
-            ["name": "Ký IPA", "status": sign ? "ok" : "error", "message": "Security.framework"],
-            ["name": "Chứng chỉ TLS", "status": ca ? "ok" : "error", "message": "Chứng chỉ Apple đóng gói trong ứng dụng."],
-            ["name": "Thiết bị", "status": report.devices.contains(where: \.ready) ? "ok" : "warn",
-             "message": report.warning.isEmpty ? "Tìm thấy \(report.devices.count) thiết bị qua USB/Wi-Fi." : report.warning]
+            ["name": "Phiên Apple", "status": sessionIssue == nil ? "ok" : "error",
+             "message": sessionIssue ?? "Đọc được phiên Apple lưu trong kho mã hóa."],
+            ["name": "Ký IPA", "status": signingIssue == nil ? "ok" : "error",
+             "message": signingIssue ?? "Có chức năng ký IPA và chứng chỉ Apple WWDR."],
+            ["name": "Chứng chỉ TLS", "status": ca ? "ok" : "error",
+             "message": ca ? "Đọc được tệp chứng chỉ TLS đi kèm MacLoadly." : "Không đọc được tệp apple-ca.pem đi kèm MacLoadly."],
+            ["name": "Thiết bị", "status": readyCount > 0 ? "ok" : "warn", "message": deviceMessage]
         ]]
     }
 
