@@ -113,7 +113,7 @@ enum Backend {
     }
 
     static func request(
-        _ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)? = nil
+        _ fields: [String: Any], progress: (@Sendable (OperationProgress) -> Void)? = nil
     ) async throws -> Data {
         return try await Task.detached(priority: .utility) {
             // Validate bundled resources before using session data. Ad hoc signing
@@ -131,7 +131,7 @@ enum Backend {
                 let file = root.appendingPathComponent("session-v2.enc")
                 try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
                 return try await vault.withPersistence(to: file) {
-                    try await coordinator.run(fields, renewalProgress: renewalProgress)
+                    try await coordinator.run(fields, progress: progress)
                 }
             }
         }.value
@@ -141,13 +141,14 @@ enum Backend {
 
 private final class RenewalProgressBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var latest: [String: RenewalProgress] = [:]
+    private var latest: [String: OperationProgress] = [:]
 
-    func store(_ update: RenewalProgress) {
-        lock.withLock { latest[update.appID] = update }
+    func store(_ update: OperationProgress) {
+        guard let appID = update.appID else { return }
+        lock.withLock { latest[appID] = update }
     }
 
-    func take() -> [String: RenewalProgress] {
+    func take() -> [String: OperationProgress] {
         lock.withLock {
             let pending = latest
             latest = [:]
@@ -167,7 +168,7 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
     @Published var library: Library?
     @Published var busy = false
     @Published private(set) var isRenewingAll = false
-    @Published private(set) var renewalProgress: [String: RenewalProgress] = [:]
+    @Published private(set) var renewalProgress: [String: OperationProgress] = [:]
     @Published private var loadingAccountIDs: Set<String>?
     @Published var message = "Đang tải thư viện…"
     @Published var error: String?
@@ -175,6 +176,7 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
     @Published private(set) var selectedIPA: URL?
     @Published private(set) var ipaPreview: IPAPreview?
     @Published private(set) var isReadingIPA = false
+    @Published private(set) var installProgress: OperationProgress?
 
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
     @Published private(set) var updatingLoginItem = false
@@ -396,7 +398,14 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
                 var request = fields
                 request["action"] = action
                 request["bonjour"] = wifi.endpoints
-                let data = try await (reportsRenewal ? requestRenewal(request) : Backend.request(request))
+                let data: Data
+                if !quiet && action == "install" {
+                    data = try await requestInstallation(request)
+                } else if reportsRenewal {
+                    data = try await requestRenewal(request)
+                } else {
+                    data = try await Backend.request(request)
+                }
                 try apply(data, completedCheck: action == "tick")
                 if error != nil { error = nil }
             } catch {
@@ -409,6 +418,18 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
                 if message != summary { message = summary }
             }
         }
+    }
+
+    private func requestInstallation(_ fields: [String: Any]) async throws -> Data {
+        let (updates, continuation) = AsyncStream<OperationProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let response = Task {
+            defer { continuation.finish() }
+            return try await Backend.request(fields) { progress in
+                continuation.yield(progress)
+            }
+        }
+        for await progress in updates { installProgress = progress }
+        return try await response.value
     }
 
     private func requestRenewal(_ fields: [String: Any]) async throws -> Data {
@@ -565,13 +586,20 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
     func installSelectedIPA() { installSelectedIPA(useExistingSignature: false) }
 
     func installSelectedIPA(useExistingSignature: Bool) {
-        guard let url = selectedIPA, ipaPreview?.canInstall == true, !selectedPhone.isEmpty else {
+        let udid = selectedPhone
+        guard let url = selectedIPA, ipaPreview?.canInstall == true, !udid.isEmpty else {
             return
         }
         Task {
+            guard !busy, !Task.isCancelled else { return }
+            if !useExistingSignature {
+                let stage = OperationProgress.Stage.preparingInstallation
+                installProgress = OperationProgress(appID: nil, stage: stage, percent: stage.percent)
+            }
+            defer { if !useExistingSignature { installProgress = nil } }
             await perform(
                 useExistingSignature ? "install_signed" : "install",
-                fields: ["ipa": url.path, "udid": selectedPhone])
+                fields: ["ipa": url.path, "udid": udid])
             if error == nil {
                 message =
                     useExistingSignature
@@ -1508,6 +1536,9 @@ struct ContentView: View {
                         systemImage: "exclamationmark.triangle"
                     ).font(.callout).foregroundStyle(MacLoadlyTheme.warning)
                 }
+                if let progress = model.installProgress {
+                    operationProgressBar(progress, label: "Tiến độ ký và cài IPA ước tính")
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { ipaActions(preview) }.fixedSize(
                         horizontal: true, vertical: false)
@@ -1549,6 +1580,23 @@ struct ContentView: View {
         )
         .macLoadlyPrimaryButtonStyle()
         .disabled(!installReady || !preview.canInstall)
+    }
+
+    private func operationProgressBar(_ progress: OperationProgress, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(progress.stage.label).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(progress.percent)%").monospacedDigit()
+            }
+            .font(.caption.weight(.medium))
+            ProgressView(value: Double(progress.percent), total: 100)
+                .progressViewStyle(.linear)
+                .tint(MacLoadlyTheme.accent)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(label))
+        .accessibilityValue("\(progress.stage.label) \(progress.percent)%")
     }
 
     private var managedApps: some View {
@@ -1643,19 +1691,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
             if let progress = renewal, !isQueued {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(progress.stage.label).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(progress.percent)%").monospacedDigit()
-                    }
-                    .font(.caption.weight(.medium))
-                    ProgressView(value: Double(progress.percent), total: 100)
-                        .tint(MacLoadlyTheme.accent)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Tiến độ gia hạn ước tính")
-                .accessibilityValue("\(progress.stage.label) \(progress.percent)%")
+                operationProgressBar(progress, label: "Tiến độ gia hạn ước tính")
             } else if !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
                 Text(cleanSavedErrorMessage(error))
                     .font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(.enabled)
@@ -1682,7 +1718,7 @@ struct ContentView: View {
                         .foregroundStyle(MacLoadlyTheme.danger)
                 }
                 if isQueued {
-                    Text(RenewalProgress.Stage.queued.label)
+                    Text(OperationProgress.Stage.queued.label)
                         .font(MacLoadlyTheme.buttonFont)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)

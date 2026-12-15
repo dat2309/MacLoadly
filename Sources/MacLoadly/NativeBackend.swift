@@ -2,10 +2,12 @@ import CryptoKit
 import Foundation
 import MacLoadlyCore
 
-struct RenewalProgress: Equatable, Sendable {
+struct OperationProgress: Equatable, Sendable {
     enum Stage: Equatable, Sendable {
         case queued
         case starting
+        case preparingInstallation
+        case cachingIPA
         case checkingDevice
         case readingIPA(IPAInspection.InspectionStep)
         case checkingCompatibility
@@ -22,6 +24,7 @@ struct RenewalProgress: Equatable, Sendable {
         case confirmingInstall(DeviceInstallationStep, Int?)
         case cleaningStagedIPA
         case recordingInstallation
+        case savingInstallation
         case saving
         case completed
         case failed
@@ -44,6 +47,8 @@ struct RenewalProgress: Equatable, Sendable {
             switch self {
             case .queued: return ("Đang chờ gia hạn", 0)
             case .starting: return ("Đang chuẩn bị gia hạn…", 0)
+            case .preparingInstallation: return ("Đang chuẩn bị ký và cài IPA…", 0)
+            case .cachingIPA: return ("Đang sao chép IPA vào thư viện…", 5)
             case .checkingDevice: return ("Đang kiểm tra kết nối iPhone…", 0)
             case .readingIPA(let step): return Self.inspectionDisplay(step, from: 10, to: 17)
             case .checkingCompatibility: return ("Đang kiểm tra IPA có phù hợp với thiết bị…", 18)
@@ -110,6 +115,7 @@ struct RenewalProgress: Equatable, Sendable {
                 return (devicePercent.map { "\(label) · \($0)% bước cài" } ?? label, estimate)
             case .cleaningStagedIPA: return ("Đang dọn IPA tạm trên iPhone…", 97)
             case .recordingInstallation: return ("Đang cập nhật bản ghi app đã cài…", 97)
+            case .savingInstallation: return ("Đang lưu app vào danh sách…", 98)
             case .saving: return ("Đang lưu hạn mới…", 98)
             case .completed: return ("Đã gia hạn", 100)
             case .failed: return ("Gia hạn chưa hoàn tất", 0)
@@ -165,7 +171,7 @@ struct RenewalProgress: Equatable, Sendable {
         }
     }
 
-    let appID: String
+    let appID: String?
     let stage: Stage
     let percent: Int
 
@@ -187,26 +193,26 @@ struct RenewalProgress: Equatable, Sendable {
     }
 }
 
-private final class RenewalReporter: @unchecked Sendable {
+private final class OperationProgressReporter: @unchecked Sendable {
     private let appID: String?
-    private let publish: (@Sendable (RenewalProgress) -> Void)?
+    private let publish: (@Sendable (OperationProgress) -> Void)?
     private let lock = NSLock()
-    private var lastProgress: RenewalProgress?
+    private var lastProgress: OperationProgress?
     private var lastErrorCode: String?
 
-    init(appID: String? = nil, publish: (@Sendable (RenewalProgress) -> Void)? = nil) {
+    init(appID: String? = nil, publish: (@Sendable (OperationProgress) -> Void)?) {
         self.appID = appID
         self.publish = publish
     }
 
-    var hasProgress: Bool { appID != nil && publish != nil }
+    var hasProgress: Bool { publish != nil }
     var installationErrorCode: String? { lock.withLock { lastErrorCode } }
 
-    func report(_ stage: RenewalProgress.Stage, percent: Int? = nil) {
+    func report(_ stage: OperationProgress.Stage, percent: Int? = nil) {
         lock.withLock {
             if let code = stage.installationErrorCode { lastErrorCode = code }
-            guard let appID, let publish else { return }
-            let update = RenewalProgress(
+            guard let publish else { return }
+            let update = OperationProgress(
                 appID: appID, stage: stage, percent: max(lastProgress?.percent ?? 0, percent ?? stage.percent))
             guard update != lastProgress else { return }
             lastProgress = update
@@ -219,10 +225,10 @@ private final class RenewalReporter: @unchecked Sendable {
         case .openingInstallServices:
             report(.openingInstallServices)
         case .transferring(let sent, let total):
-            let transferred = Int(100 * RenewalProgress.transferFraction(sent: sent, total: total))
-            report(.transferring(transferred), percent: RenewalProgress.transferPercent(sent: sent, total: total))
+            let transferred = Int(100 * OperationProgress.transferFraction(sent: sent, total: total))
+            report(.transferring(transferred), percent: OperationProgress.transferPercent(sent: sent, total: total))
         case .deviceInstall(let step, let percent):
-            report(.confirmingInstall(step, percent), percent: percent.map(RenewalProgress.deviceInstallPercent))
+            report(.confirmingInstall(step, percent), percent: percent.map(OperationProgress.deviceInstallPercent))
         case .cleaningStagedIPA:
             report(.cleaningStagedIPA)
         case .coreDevice(let step):
@@ -260,11 +266,11 @@ actor NativeBackend {
         provisioning = AppleProvisioning(account: account)
     }
 
-    func run(_ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)? = nil) async throws -> Data {
-        try await JSONSerialization.data(withJSONObject: response(fields, renewalProgress: renewalProgress))
+    func run(_ fields: [String: Any], progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> Data {
+        try await JSONSerialization.data(withJSONObject: response(fields, progress: progress))
     }
 
-    private func response(_ fields: [String: Any], renewalProgress: (@Sendable (RenewalProgress) -> Void)?) async throws -> [String: Any] {
+    private func response(_ fields: [String: Any], progress: (@Sendable (OperationProgress) -> Void)?) async throws -> [String: Any] {
         let action = fields["action"] as? String ?? "status"
         if action == "devices" {
             let report = await scanDevices()
@@ -304,9 +310,9 @@ actor NativeBackend {
         case "track_installed":
             try await trackInstalled(fields, in: &state)
         case "install_signed", "install":
-            try await install(fields, signed: action == "install_signed", in: &state)
+            try await install(fields, signed: action == "install_signed", in: &state, progress: progress)
         case "tick", "refresh":
-            try await renew(&state, force: action == "refresh", selected: fields["id"] as? String, progress: renewalProgress)
+            try await renew(&state, force: action == "refresh", selected: fields["id"] as? String, progress: progress)
         case "doctor":
             return await diagnostics()
         default:
@@ -369,9 +375,10 @@ actor NativeBackend {
                          teamID: nil, icon: info.icon, adopted: true, in: &state)
     }
 
-    private func install(_ fields: [String: Any], signed: Bool, in state: inout [String: Any]) async throws {
+    private func install(_ fields: [String: Any], signed: Bool, in state: inout [String: Any],
+                         progress: (@Sendable (OperationProgress) -> Void)?) async throws {
         var phase = "READ_IPA"
-        let reporter = RenewalReporter()
+        let reporter = OperationProgressReporter(publish: progress)
         do {
             let (source, udid) = try Self.selection(fields)
             if signed {
@@ -390,11 +397,14 @@ actor NativeBackend {
                 return
             }
             phase = "CACHE_IPA"
+            reporter.report(.cachingIPA)
             let cached = try IPAStage.cache(source, in: root.appendingPathComponent("IPAs", isDirectory: true))
             phase = "DEVICE"
+            reporter.report(.checkingDevice)
             let device = try await selectedDevice(udid)
             let entry = try await provisionAndInstall(cached, on: device, oldRecord: nil, reporter: reporter)
             phase = "SAVE_RECORD"
+            reporter.report(.savingInstallation)
             try upsert(entry, adopted: false, in: &state)
         } catch {
             if error is IPAInputFailure { throw error }
@@ -411,7 +421,7 @@ actor NativeBackend {
         let index: Int
         let entry: Data
         let device: NativeDeviceTransport.Device
-        let reporter: RenewalReporter
+        let reporter: OperationProgressReporter
     }
 
     private enum RenewalOutcome: Sendable {
@@ -420,7 +430,7 @@ actor NativeBackend {
     }
 
     private func renew(_ state: inout [String: Any], force: Bool, selected: String?,
-                       progress: (@Sendable (RenewalProgress) -> Void)?) async throws {
+                       progress: (@Sendable (OperationProgress) -> Void)?) async throws {
         var apps = state["apps"] as? [[String: Any]] ?? []
         let renewable = apps.indices.filter { apps[$0]["signed_only"] as? Bool != true }
         guard !renewable.isEmpty, force || state["automatic"] as? Bool == true else { return }
@@ -430,7 +440,7 @@ actor NativeBackend {
         }
         let selectedID = selected.flatMap { $0.isEmpty ? nil : $0 }
         if let selectedID, renewable.contains(where: { apps[$0]["id"] as? String == selectedID }) {
-            progress?(RenewalProgress(appID: selectedID, stage: .checkingDevice, percent: RenewalProgress.Stage.checkingDevice.percent))
+            progress?(OperationProgress(appID: selectedID, stage: .checkingDevice, percent: OperationProgress.Stage.checkingDevice.percent))
         }
         let devices = await scanDevices().devices.filter(\.ready)
         let readyDevices = Dictionary(devices.map { (RenewalPolicy.deviceKey($0.udid), $0) },
@@ -446,9 +456,9 @@ actor NativeBackend {
             }
         }
 
-        func save(_ outcome: RenewalOutcome, at index: Int, reporter: RenewalReporter) throws {
+        func save(_ outcome: RenewalOutcome, at index: Int, reporter: OperationProgressReporter) throws {
             var entry = apps[index]
-            let stage: RenewalProgress.Stage
+            let stage: OperationProgress.Stage
             switch outcome {
             case .installed(let data):
                 let latest = try Self.renewalEntry(from: data)
@@ -486,7 +496,7 @@ actor NativeBackend {
                 }
                 continue
             }
-            let reporter = RenewalReporter(appID: id, publish: progress)
+            let reporter = OperationProgressReporter(appID: id, publish: id == nil ? nil : progress)
             do {
                 let data = try JSONSerialization.data(withJSONObject: entry)
                 let record = try JSONDecoder().decode(RenewalPolicy.Record.self, from: data)
@@ -572,7 +582,7 @@ actor NativeBackend {
     }
 
     private func withVaultAccess<Value>(
-        reporter: RenewalReporter? = nil, _ operation: () async throws -> Value
+        reporter: OperationProgressReporter? = nil, _ operation: () async throws -> Value
     ) async throws -> Value {
         // Apple provisioning and pairing both access the mutable session vault.
         if vaultInUse {
@@ -599,7 +609,7 @@ actor NativeBackend {
     }
 
     private func provisionAndInstall(_ source: URL, on device: NativeDeviceTransport.Device, oldRecord: [String: Any]?,
-                                     reporter: RenewalReporter) async throws -> [String: Any] {
+                                     reporter: OperationProgressReporter) async throws -> [String: Any] {
         let preview = try await Self.offloadDeviceWork {
             try IPAInspection.preview(source) { reporter.report(.readingIPA($0)) }
         }
