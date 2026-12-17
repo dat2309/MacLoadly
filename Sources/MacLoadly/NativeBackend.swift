@@ -5,7 +5,7 @@ import MacLoadlyCore
 struct OperationProgress: Equatable, Sendable {
     enum Stage: Equatable, Sendable {
         case queued
-        case starting
+        case skippedOffline
         case preparingInstallation
         case cachingIPA
         case checkingDevice
@@ -46,7 +46,7 @@ struct OperationProgress: Equatable, Sendable {
         private var display: (label: String, percent: Int) {
             switch self {
             case .queued: return ("Đang chờ gia hạn", 0)
-            case .starting: return ("Đang chuẩn bị gia hạn…", 0)
+            case .skippedOffline: return ("Bỏ qua vì iPhone không phản hồi", 0)
             case .preparingInstallation: return ("Đang chuẩn bị ký và cài IPA…", 0)
             case .cachingIPA: return ("Đang sao chép IPA vào thư viện…", 5)
             case .checkingDevice: return ("Đang kiểm tra kết nối iPhone…", 0)
@@ -254,12 +254,13 @@ actor NativeBackend {
     private var vaultInUse = false
     private var vaultWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(root: URL, resources: URL, vault: EngineVault, bonjour: [[String: Any]]) {
+    init(root: URL, resources: URL, vault: EngineVault, bonjour: [[String: Any]],
+         transport: NativeDeviceTransport? = nil) {
         self.root = root
         self.store = LibraryStore(root: root)
         self.vault = vault
         self.bonjour = bonjour
-        transport = NativeDeviceTransport(vault: vault)
+        self.transport = transport ?? NativeDeviceTransport(vault: vault)
         caBundle = resources.appendingPathComponent("security/apple-ca.pem")
         intermediate = resources.appendingPathComponent("security/AppleWWDRCAG3.cer")
         account = AppleAccount(vault: vault, caBundle: caBundle, auditFile: root.appendingPathComponent("network-audit.jsonl"))
@@ -425,6 +426,7 @@ actor NativeBackend {
     }
 
     private enum RenewalOutcome: Sendable {
+        case skippedOffline
         case installed(Data)
         case failed(String)
     }
@@ -451,15 +453,16 @@ actor NativeBackend {
                   let udid = apps[index]["udid"] as? String else {
                 throw EngineFailure("Không tìm thấy app có thể gia hạn trong thư viện.")
             }
-            guard readyDevices[RenewalPolicy.deviceKey(udid)] != nil else {
-                throw EngineFailure("iPhone đã chọn chưa kết nối hoặc chưa sẵn sàng.")
-            }
+            guard readyDevices[RenewalPolicy.deviceKey(udid)] != nil else { return }
         }
 
         func save(_ outcome: RenewalOutcome, at index: Int, reporter: OperationProgressReporter) throws {
             var entry = apps[index]
             let stage: OperationProgress.Stage
             switch outcome {
+            case .skippedOffline:
+                reporter.report(.skippedOffline)
+                return
             case .installed(let data):
                 let latest = try Self.renewalEntry(from: data)
                 reporter.report(.saving)
@@ -516,7 +519,6 @@ actor NativeBackend {
                 for job in waiting { job.reporter.report(.queued) }
             }
             try await runRenewalQueues(queues, operation: { job in
-                job.reporter.report(.starting)
                 return await self.renewApp(job)
             }) { job, outcome in
                 try save(outcome, at: job.index, reporter: job.reporter)
@@ -565,9 +567,20 @@ actor NativeBackend {
     private func renewApp(_ job: RenewalJob) async -> RenewalOutcome {
         do {
             try Task.checkCancellation()
+            // Once a phone stops responding, skip the rest of its queue for this scan.
+            let key = RenewalPolicy.deviceKey(job.device.udid)
+            guard deviceSnapshot?.devices.contains(where: { RenewalPolicy.deviceKey($0.udid) == key }) == true
+            else { return .skippedOffline }
+            job.reporter.report(.checkingDevice)
+            let installation = try await withVaultAccess { try transport.installation(for: job.device) }
+            guard try await Self.offloadDeviceWork({ try installation.prepareForRenewal() }) else {
+                deviceSnapshot?.removeDisconnectedDevice(udid: job.device.udid)
+                return .skippedOffline
+            }
             let entry = try Self.renewalEntry(from: job.entry)
             let (source, _) = try Self.selection(["ipa": entry["source_ipa"] as Any, "udid": entry["udid"] as Any])
-            let latest = try await provisionAndInstall(source, on: job.device, oldRecord: entry, reporter: job.reporter)
+            let latest = try await provisionAndInstall(source, on: job.device, oldRecord: entry,
+                                                       preparedInstallation: installation, reporter: job.reporter)
             return .installed(try JSONSerialization.data(withJSONObject: latest))
         } catch {
             return .failed(Self.safe(error))
@@ -609,6 +622,7 @@ actor NativeBackend {
     }
 
     private func provisionAndInstall(_ source: URL, on device: NativeDeviceTransport.Device, oldRecord: [String: Any]?,
+                                     preparedInstallation: NativeDeviceTransport.Installation? = nil,
                                      reporter: OperationProgressReporter) async throws -> [String: Any] {
         let preview = try await Self.offloadDeviceWork {
             try IPAInspection.preview(source) { reporter.report(.readingIPA($0)) }
@@ -622,9 +636,14 @@ actor NativeBackend {
            let actual = platformByDevice[kind], actual != platform {
             throw EngineFailure("IPA được build cho nền tảng khác với thiết bị đã chọn.")
         }
-        reporter.report(.preparingDevice)
-        let installation = try await withVaultAccess { try transport.installation(for: device) }
-        try await Self.offloadDeviceWork { try installation.prepare() }
+        let installation: NativeDeviceTransport.Installation
+        if let preparedInstallation {
+            installation = preparedInstallation
+        } else {
+            reporter.report(.preparingDevice)
+            installation = try await withVaultAccess { try transport.installation(for: device) }
+            try await Self.offloadDeviceWork { try installation.prepare() }
+        }
         let options = oldRecord?["options"] as? [String: Any] ?? [:]
         let displayName = options["display_name"] as? String
         let version = options["bundle_version"] as? String

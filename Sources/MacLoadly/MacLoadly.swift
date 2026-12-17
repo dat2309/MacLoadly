@@ -294,16 +294,22 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
             lastCheckDate = checkedAt
             if timer != nil { scheduleCheckTimer(after: checkedAt) }
         }
-        let failed = snapshot.apps.filter { !($0.last_error ?? "").isEmpty }.count
-        let summary: String
-        if failed > 0 {
-            summary = "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới."
-        } else if let lastCheckDate {
-            summary = "Đã kiểm tra lúc \(lastCheckDate.formatted(date: .omitted, time: .shortened))"
-        } else {
-            summary = "Đã cập nhật trạng thái."
-        }
+        let summary = librarySummary(snapshot)
         if message != summary { message = summary }
+    }
+
+    private func librarySummary(_ snapshot: Library) -> String {
+        let failed = snapshot.apps.filter { app in
+            guard !(app.last_error ?? "").isEmpty,
+                  let phone = app.installationDevice(in: snapshot.devices).phone else { return false }
+            return phone.ready != false
+        }.count
+        if failed > 0 {
+            return "Có \(failed) app gia hạn lỗi — xem chi tiết bên dưới."
+        } else if let lastCheckDate {
+            return "Đã kiểm tra lúc \(lastCheckDate.formatted(date: .omitted, time: .shortened))"
+        }
+        return "Đã cập nhật trạng thái."
     }
 
     private func updateSelectedPhone() {
@@ -353,11 +359,13 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
             } catch {
                 snapshot = DeviceSnapshot(devices: [], device_error: error.localizedDescription)
             }
-            guard var current = library else { return }
+            guard let previous = library else { return }
+            var current = previous
             current.devices = snapshot.devices
             current.device_error = snapshot.device_error
             current.apps = snapshot.apps ?? current.apps
-            guard library != current else { return }
+            guard previous != current else { return }
+            if message == librarySummary(previous) { message = librarySummary(current) }
             library = current
             updateSelectedPhone()
         }
@@ -1690,10 +1698,12 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            if let progress = renewal, !isQueued {
+            if renewal?.stage == .skippedOffline {
+                Text(OperationProgress.Stage.skippedOffline.label).font(.caption).foregroundStyle(.secondary)
+            } else if let progress = renewal, !isQueued {
                 operationProgressBar(progress, label: "Tiến độ gia hạn ước tính")
-            } else if !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
-                Text(cleanSavedErrorMessage(error))
+            } else if isDeviceReady, !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
+                Text("Lỗi lần gia hạn trước — \(cleanSavedErrorMessage(error))")
                     .font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(.enabled)
             }
             let expiryStatus = Group {

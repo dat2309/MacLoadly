@@ -8,6 +8,7 @@ let package = Package(
         .systemLibrary(name: "CArchive"),
         .target(name: "MacLoadlyCore", dependencies: ["CArchive"]),
         .executableTarget(name: "MacLoadly", dependencies: ["MacLoadlyCore"]),
-        .executableTarget(name: "MacLoadlyDevice", dependencies: ["MacLoadlyCore"])
+        .executableTarget(name: "MacLoadlyDevice", dependencies: ["MacLoadlyCore"]),
+        .testTarget(name: "MacLoadlyTests", dependencies: ["MacLoadly", "MacLoadlyCore"])
     ]
 )

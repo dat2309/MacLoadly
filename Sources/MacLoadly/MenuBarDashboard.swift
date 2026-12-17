@@ -183,7 +183,7 @@ struct MenuBarDashboard: View {
 
     private var activity: some View {
         let active = model.renewalProgress.values.filter {
-            $0.stage != .queued && $0.stage != .completed && $0.stage != .failed
+            $0.stage != .queued && $0.stage != .completed && $0.stage != .failed && $0.stage != .skippedOffline
         }
         let progress = active.count > 1
             ? "Đang gia hạn \(active.count) app…"

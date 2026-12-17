@@ -95,6 +95,17 @@ public struct CoreDeviceTransport: Sendable {
         return device
     }
 
+    func prepareForRenewal(identifier: String, udid: String) throws -> Bool {
+        // A listed tunnel can outlive the phone's connection. Only treat a failed
+        // details request as a missed probe, never a failed install command.
+        do {
+            _ = try prepare(identifier: identifier, udid: udid)
+            return true
+        } catch TransportError.offline, TransportError.requestFailed {
+            return false
+        }
+    }
+
     public func isInstalled(identifier: String, bundleID: String) throws -> Bool {
         let result: Apps = try result(
             ["device", "info", "apps", "--device", identifier, "--bundle-id", bundleID, "--include-all-apps"],
@@ -131,10 +142,10 @@ public struct CoreDeviceTransport: Sendable {
                                         progress: ((InstallStep) -> Void)? = nil) throws -> Report<T> {
         let data = try command(arguments, timeout, progress)
         progress?(.checkingResult)
-        guard let report = try? JSONDecoder().decode(Report<T>.self, from: data),
-              report.info.outcome == "success" else {
+        guard let report = try? JSONDecoder().decode(Report<T>.self, from: data) else {
             throw TransportError.command
         }
+        guard report.info.outcome == "success" else { throw TransportError.requestFailed }
         return report
     }
 
@@ -192,6 +203,8 @@ public struct CoreDeviceTransport: Sendable {
                 timeout: timeout + 5, output: installOutput?.writer ?? .nullDevice, installOutput: installOutput
             )
             return try Data(contentsOf: output)
+        } catch let error as TransportError {
+            throw error
         } catch {
             throw TransportError.command
         }
@@ -228,9 +241,9 @@ public struct CoreDeviceTransport: Sendable {
             if exited.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
-            throw TransportError.command
+            throw TransportError.requestFailed
         }
-        guard process.terminationStatus == 0 else { throw TransportError.command }
+        guard process.terminationStatus == 0 else { throw TransportError.requestFailed }
     }
 }
 
@@ -310,11 +323,11 @@ private struct DeviceReport: Decodable, Sendable {
 }
 
 private enum TransportError: LocalizedError {
-    case command, xcodeUnavailable, identity, offline, installUnavailable
+    case command, requestFailed, xcodeUnavailable, identity, offline, installUnavailable
 
     var errorDescription: String? {
         switch self {
-        case .command:
+        case .command, .requestFailed:
             return "CoreDevice chưa hoàn tất yêu cầu. Kiểm tra kết nối iPhone, Developer Mode và phiên bản iOS được Xcode hỗ trợ."
         case .xcodeUnavailable:
             return "Nguồn CoreDevice cần Xcode đã cài trên Mac."

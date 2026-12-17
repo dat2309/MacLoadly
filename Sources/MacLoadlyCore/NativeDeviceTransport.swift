@@ -34,8 +34,13 @@ public final class NativeDeviceTransport {
     }
 
     public struct Scan {
-        public let devices: [Device]
+        public private(set) var devices: [Device]
         public let warning: String
+
+        public mutating func removeDisconnectedDevice(udid: String) {
+            let key = RenewalPolicy.deviceKey(udid)
+            devices.removeAll { RenewalPolicy.deviceKey($0.udid) == key }
+        }
     }
 
     private let mux: USBMux
@@ -152,6 +157,19 @@ public final class NativeDeviceTransport {
                 _ = try core.prepare(identifier: selected.identifier, udid: device.udid)
             } else {
                 _ = try session()
+            }
+        }
+
+        public func prepareForRenewal() throws -> Bool {
+            guard device.ready else { return false }
+            if let selected = device.core {
+                return try core.prepareForRenewal(identifier: selected.identifier, udid: device.udid)
+            }
+            do {
+                _ = try session()
+                return true
+            } catch DeviceConnectionError.offline, DeviceConnectionError.timeout {
+                return false
             }
         }
 
