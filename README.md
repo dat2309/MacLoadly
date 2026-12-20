@@ -16,6 +16,8 @@ Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme 
 4. Trong **Cài IPA**, chọn thiết bị, bấm **Chọn IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn. Xem hạn ký trong **App đã quản lý**.
 5. Trong **Cài đặt**, bật **Tự gia hạn khi iPhone kết nối**. Chọn **Bật bảng điều khiển khi khởi động** nếu muốn MacLoadly tự mở khi đăng nhập macOS.
 
+Nếu Apple trả **HTTP 503** khi khởi tạo phiên đăng nhập, MacLoadly thử lại một lần sau 3 giây hoặc theo thời gian chờ Apple yêu cầu. Nếu Apple yêu cầu chờ hơn 5 giây, app hiển thị thời gian chờ để bạn chủ động thử lại. App không tự gửi lại mã 2FA. Nếu lỗi kéo dài, kiểm tra [trạng thái dịch vụ Apple](https://www.apple.com/support/systemstatus/) và thử lại sau.
+
 ### Kết nối Wi-Fi
 
 Trong Finder, chọn iPhone và bật **Show this iPhone when on Wi-Fi**. Đặt Mac và iPhone trên cùng mạng rồi bấm **Quét Wi-Fi**. Cho phép MacLoadly truy cập **Local Network** khi macOS hỏi. Có thể sửa quyền trong **System Settings → Privacy & Security → Local Network**.
@@ -29,6 +31,7 @@ App dò qua usbmuxd và Bonjour. Khi usbmuxd chưa liệt kê thiết bị, MacL
 - MacLoadly kiểm tra gia hạn khi mở app, khi Mac thức dậy và theo chu kỳ đặt trong **Cài đặt**, mặc định 30 phút. App bật **Tự gia hạn** được gia hạn khi còn dưới 48 giờ và iPhone đã kết nối. **Gia hạn** và **Gia hạn tất cả** có thể gia hạn thủ công khi app còn tối đa 7 ngày và iPhone sẵn sàng, kể cả trong thời gian chờ thử lại.
 - Trước khi đọc IPA để gia hạn, MacLoadly kiểm tra lại kết nối với iPhone. Nếu máy đã ngắt kết nối hoặc không phản hồi, MacLoadly bỏ qua các app trên máy đó trong lượt kiểm tra hiện tại, giữ nguyên số lần thất bại và lịch thử lại. Các thiết bị khác vẫn được xử lý.
 - Gia hạn sử dụng IPA nguồn đã lưu, Bundle ID, team cũ và tài khoản đã ký nếu thư viện có lưu tài khoản đó. Chỉ ghi nhận thành công nếu thiết bị báo cài xong và profile mới có hạn xa hơn.
+- Nếu Apple báo **mã 1100**, bấm **Đăng nhập lại** trên app bị lỗi, xác thực tài khoản đã ký rồi bấm **Gia hạn tất cả**. Các app dùng chung tài khoản chỉ cần đăng nhập lại một lần. Không cần đăng xuất hay thu hồi chứng chỉ.
 - **Gia hạn tất cả** có thể ký và cài đồng thời trên tối đa 3 thiết bị. Nếu một thiết bị có nhiều app cần gia hạn, MacLoadly xử lý các app đó lần lượt.
 - Đóng cửa sổ vẫn tiếp tục kiểm tra trong menu bar. Chọn **Thoát MacLoadly** sẽ dừng kiểm tra cho đến khi mở lại. Xóa mục khỏi thư viện chỉ dừng theo dõi.
 - Quyền ký, số lượng app, tuổi thọ profile và entitlement phụ thuộc tài khoản Apple. Cài, mở app và gia hạn trên iPhone thật cần được xác minh với tài khoản dùng để ký.

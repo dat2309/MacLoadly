@@ -98,7 +98,11 @@ public struct AnisetteClient {
               identity.user_agent.utf8.allSatisfy({ $0 < 128 }) else {
             throw ProtocolError.unavailable
         }
-        return identity
+        // GrandSlam expects the legacy spelling in the OS field of X-MMe-Client-Info.
+        // Keep the provider's version, build, model, client and user agent together.
+        let clientInfo = identity.client_info.replacingOccurrences(
+            of: #"\A(<[^<>]+> <)macOS;"#, with: "$1Mac OS X;", options: .regularExpression)
+        return Identity(client_info: clientInfo, user_agent: identity.user_agent)
     }
 
     private func headers(_ state: State, identity: Identity) async throws -> Headers {

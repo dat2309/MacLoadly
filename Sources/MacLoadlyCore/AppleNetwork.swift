@@ -95,6 +95,10 @@ public enum AppleNetwork {
         guard let http = response as? HTTPURLResponse else {
             throw Failure(kind: .connection, message: "Dịch vụ trả phản hồi HTTP không hợp lệ.")
         }
+        if route.host == "gsa.apple.com", route.path == "/grandslam/GsService2" {
+            // Record the result separately from the preflight policy decision, never the login payload.
+            try? audit("login_http", route: route, in: auditFile, details: ["status": http.statusCode])
+        }
         guard !(300..<400).contains(http.statusCode) else {
             throw Failure(kind: .policy, message: "Đã chặn chuyển hướng HTTP để bảo vệ thông tin đăng nhập.")
         }

@@ -255,16 +255,19 @@ actor NativeBackend {
     private var vaultWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(root: URL, resources: URL, vault: EngineVault, bonjour: [[String: Any]],
-         transport: NativeDeviceTransport? = nil) {
+         transport: NativeDeviceTransport? = nil, account: AppleAccount? = nil) {
         self.root = root
         self.store = LibraryStore(root: root)
         self.vault = vault
         self.bonjour = bonjour
         self.transport = transport ?? NativeDeviceTransport(vault: vault)
-        caBundle = resources.appendingPathComponent("security/apple-ca.pem")
+        let caBundle = resources.appendingPathComponent("security/apple-ca.pem")
+        self.caBundle = caBundle
         intermediate = resources.appendingPathComponent("security/AppleWWDRCAG3.cer")
-        account = AppleAccount(vault: vault, caBundle: caBundle, auditFile: root.appendingPathComponent("network-audit.jsonl"))
-        provisioning = AppleProvisioning(account: account)
+        let client = account ?? AppleAccount(vault: vault, caBundle: caBundle,
+                                             auditFile: root.appendingPathComponent("network-audit.jsonl"))
+        self.account = client
+        provisioning = AppleProvisioning(account: client)
     }
 
     func run(_ fields: [String: Any], progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> Data {
@@ -287,9 +290,15 @@ actor NativeBackend {
         switch action {
         case "status": break
         case "login":
-            return try await account.login(email: fields["email"] as? String ?? "",
-                                           password: fields["password"] as? String ?? "", code: fields["code"] as? String,
-                                           phoneID: phoneID)
+            let email = fields["email"] as? String ?? ""
+            let previous = fields["reauthenticate"] as? Bool == true ? try account.activeEmail() : nil
+            let result = try await account.login(email: email, password: fields["password"] as? String ?? "",
+                                                 code: fields["code"] as? String, phoneID: phoneID)
+            if result["login_status"] as? String == "authenticated" {
+                if let previous { try account.select(email: previous) }
+                try store.clearSessionErrors(for: email, in: state)
+            }
+            return result
         case "request_sms":
             return try await account.sendSMS(email: fields["email"] as? String ?? "", phoneID: phoneID)
         case "list_certificates", "revoke_certificate":
@@ -428,7 +437,7 @@ actor NativeBackend {
     private enum RenewalOutcome: Sendable {
         case skippedOffline
         case installed(Data)
-        case failed(String)
+        case failed(String, code: Int? = nil)
     }
 
     private func renew(_ state: inout [String: Any], force: Bool, selected: String?,
@@ -469,12 +478,14 @@ actor NativeBackend {
                 entry.merge(latest.filter { $0.key != "id" && $0.key != "enabled" && $0.key != "last_success" }) { _, new in new }
                 entry["last_success"] = Self.timestamp()
                 entry["last_error"] = ""
+                entry.removeValue(forKey: "last_error_code")
                 entry["retry_after"] = NSNull()
                 entry["failures"] = 0
                 stage = .completed
-            case .failed(let message):
+            case .failed(let message, let code):
                 let failures = min(max(entry["failures"] as? Int ?? 0, 0), Int.max - 1) + 1
                 entry["last_error"] = message
+                entry["last_error_code"] = code
                 entry["failures"] = failures
                 entry["retry_after"] = RenewalPolicy.retryAfter(failures: failures)
                 stage = .failed
@@ -582,6 +593,8 @@ actor NativeBackend {
             let latest = try await provisionAndInstall(source, on: job.device, oldRecord: entry,
                                                        preparedInstallation: installation, reporter: job.reporter)
             return .installed(try JSONSerialization.data(withJSONObject: latest))
+        } catch is AppleAccount.SessionExpired {
+            return .failed(AppleAccount.SessionExpired.message, code: AppleAccount.SessionExpired.code)
         } catch {
             return .failed(Self.safe(error))
         }

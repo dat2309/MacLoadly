@@ -481,7 +481,8 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
         }
     }
 
-    func login(email: String, password: String, code: String, phoneID: Int? = nil) async -> String?
+    func login(email: String, password: String, code: String, phoneID: Int? = nil,
+               reauthenticate: Bool = false) async -> String?
     {
         guard await beginInteractiveWork() else { return nil }
         error = nil
@@ -489,6 +490,7 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
         do {
             var fields: [String: Any] = [
                 "action": "login", "email": email, "password": password, "code": code,
+                "reauthenticate": reauthenticate,
                 "bonjour": wifi.endpoints,
             ]
             if let phoneID { fields["phone_id"] = phoneID }
@@ -500,6 +502,7 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
             if let destination = result.destination { verificationDestination = destination }
             if status == "authenticated" {
                 try apply(await Backend.request(["action": "status", "bonjour": wifi.endpoints]))
+                if reauthenticate { message = "Đã đăng nhập lại. Bạn có thể thử gia hạn lại trong App đã quản lý." }
             }
             return status
         } catch {
@@ -888,7 +891,11 @@ struct ContentView: View {
     }
 
     @EnvironmentObject var model: Model
-    @State private var loginSheet = false
+    private struct LoginPrompt: Identifiable {
+        let id = UUID()
+        var email: String?
+    }
+    @State private var loginSheet: LoginPrompt?
     @State private var identitySheet = false
     @State private var certificateSheet = false
     @State private var identityURL: URL?
@@ -995,7 +1002,9 @@ struct ContentView: View {
         ) {
             identityImport
         }
-        .sheet(isPresented: $loginSheet) { LoginView().environmentObject(model) }
+        .sheet(item: $loginSheet) { prompt in
+            LoginView(reauthenticationEmail: prompt.email).environmentObject(model)
+        }
 
         .alert("Ngừng quản lý ứng dụng?", isPresented: $confirmingRemoval, presenting: removeTarget)
         { app in
@@ -1242,7 +1251,7 @@ struct ContentView: View {
                     }
                     Divider()
                     Button {
-                        loginSheet = true
+                        loginSheet = LoginPrompt()
                     } label: {
                         Label("Thêm tài khoản", systemImage: "person.badge.plus")
                     }
@@ -1286,7 +1295,7 @@ struct ContentView: View {
                         .help("Cập nhật loại team và thiết bị đã đăng ký với Apple")
                     }
                     Button {
-                        loginSheet = true
+                        loginSheet = LoginPrompt()
                     } label: {
                         Label("Thêm tài khoản", systemImage: "person.badge.plus")
                     }
@@ -1349,6 +1358,8 @@ struct ContentView: View {
                     AppleAccountLoadingIndicator(showsLabel: false)
                 }
                 Spacer()
+                Button("Đăng nhập lại") { loginSheet = LoginPrompt(email: saved.email) }
+                    .disabled(model.busy)
                 if active {
                     Button {
                         Task { await model.perform("logout") }
@@ -1657,6 +1668,8 @@ struct ContentView: View {
             status = ("Không có kết nối", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
         case _ where !isDeviceReady:
             status = ("Chưa sẵn sàng", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
+        case _ where app.needsAppleLogin:
+            status = ("Cần đăng nhập lại", "person.crop.circle.badge.exclamationmark", MacLoadlyTheme.warning)
         default:
             status = ("Sẵn sàng", "checkmark.circle.fill", MacLoadlyTheme.success)
         }
@@ -1702,6 +1715,13 @@ struct ContentView: View {
                 Text(OperationProgress.Stage.skippedOffline.label).font(.caption).foregroundStyle(.secondary)
             } else if let progress = renewal, !isQueued {
                 operationProgressBar(progress, label: "Tiến độ gia hạn ước tính")
+            } else if app.needsAppleLogin, !isMissingSigningAccount {
+                Text(AppleAccount.SessionExpired.message)
+                    .font(.caption).foregroundStyle(MacLoadlyTheme.warning)
+                if let saved = savedAccounts.first(where: { EngineVault.accountSlug($0.email) == app.signing_account }) {
+                    Button("Đăng nhập lại") { loginSheet = LoginPrompt(email: saved.email) }
+                        .help(saved.email)
+                }
             } else if isDeviceReady, !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
                 Text("Lỗi lần gia hạn trước — \(cleanSavedErrorMessage(error))")
                     .font(.caption).foregroundStyle(MacLoadlyTheme.danger).textSelection(.enabled)
@@ -2040,9 +2060,11 @@ struct CertificateView: View {
 
 struct LoginView: View {
     var isRequired = false
+    var reauthenticationEmail: String?
     @EnvironmentObject var model: Model
     @Environment(\.dismiss) private var dismiss
-    @State private var email = ""
+    @State private var enteredEmail = ""
+    private var email: String { reauthenticationEmail ?? enteredEmail }
     @State private var password = ""
     @State private var code = ""
     @State private var needsCode = false
@@ -2078,7 +2100,11 @@ struct LoginView: View {
                 "Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát."
             )
             .font(.caption).foregroundStyle(.secondary)
-            TextField("Email Apple", text: $email).disabled(model.busy || awaitingCode)
+            if let reauthenticationEmail {
+                Label(reauthenticationEmail, systemImage: "person.crop.circle")
+            } else {
+                TextField("Email Apple", text: $enteredEmail).disabled(model.busy || awaitingCode)
+            }
             SecureField("Mật khẩu Apple", text: $password).disabled(model.busy || awaitingCode)
             Toggle("Tôi đã đọc thông tin kết nối bên trên", isOn: $acknowledged)
                 .controlSize(MacLoadlyTheme.checkboxSize)
@@ -2144,7 +2170,8 @@ struct LoginView: View {
                 Task {
                     let phoneID = choosingPhone ? selectedPhoneID : nil
                     let status = await model.login(
-                        email: email, password: password, code: code, phoneID: phoneID)
+                        email: email, password: password, code: code, phoneID: phoneID,
+                        reauthenticate: reauthenticationEmail != nil)
                     if status == "choose_sms" {
                         smsResendAvailableAt = Date().addingTimeInterval(
                             SecondFactor.initialSMSResendDelay)

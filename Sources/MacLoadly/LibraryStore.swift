@@ -14,10 +14,21 @@ struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
     var expires_at: String?
     var last_success: String?
     var last_error: String?
+    var last_error_code: Int?
     var device_name: String? = nil
     var team_id: String? = nil
     var signing_account: String? = nil
     var icon: String? = nil
+
+    var needsAppleLogin: Bool {
+        Self.isSessionError(code: last_error_code, message: last_error)
+    }
+
+    static func isSessionError(code: Int?, message: String?) -> Bool {
+        if let code { return code == AppleAccount.SessionExpired.code }
+        // Older libraries only saved the localized developer error.
+        return message?.hasPrefix("Apple từ chối yêu cầu developer (mã 1100).") == true
+    }
 
     static func decodeIcon(_ icon: String?) -> Data? {
         guard let icon, icon.hasPrefix(Self.iconPrefix) else { return nil }
@@ -87,6 +98,28 @@ struct LibraryStore: Sendable {
             throw StoreError.invalidLibrary
         }
         return state
+    }
+
+    func clearSessionErrors(for email: String, in state: [String: Any]) throws {
+        guard var apps = state["apps"] as? [[String: Any]] else { return }
+        let slug = EngineVault.accountSlug(email)
+        var changed = false
+        for index in apps.indices {
+            let app = apps[index]
+            guard app["signing_account"] as? String == slug,
+                  ManagedApp.isSessionError(code: app["last_error_code"] as? Int,
+                                            message: app["last_error"] as? String) else { continue }
+            apps[index]["last_error"] = ""
+            apps[index].removeValue(forKey: "last_error_code")
+            apps[index]["retry_after"] = NSNull()
+            apps[index]["failures"] = 0
+            changed = true
+        }
+        if changed {
+            var updated = state
+            updated["apps"] = apps
+            try saveLocked(updated)
+        }
     }
 
     func rememberDeviceNames(_ names: [String: String], in state: inout [String: Any]) throws -> Bool {

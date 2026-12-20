@@ -1,6 +1,12 @@
 import Foundation
 
-public struct AppleAccount {
+public final class AppleAccount {
+    public struct SessionExpired: LocalizedError {
+        public static let code = 1100
+        public static let message = "Phiên Apple đã hết hạn hoặc không còn hợp lệ (mã 1100). Đăng nhập lại tài khoản đã ký app rồi thử lại."
+        public var errorDescription: String? { Self.message }
+    }
+
     public struct SavedAccount: Codable, Equatable, Identifiable, Sendable {
         public var id: String { email.lowercased() }
         public var hasTeamDetails: Bool { teamKind != nil }
@@ -31,8 +37,10 @@ public struct AppleAccount {
     private let authenticate: (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result
     private let verify: (SecondFactor.Command) async -> SecondFactor.Result
     private let developer: (DeveloperPortal.Command) async throws -> DeveloperPortal.Result
+    // One account client per backend operation, shared by all devices in a renewal batch.
+    private var rejectedSessions: Set<String> = []
 
-    public init(vault: EngineVault, caBundle: URL, auditFile: URL) {
+    public convenience init(vault: EngineVault, caBundle: URL, auditFile: URL) {
         let anisette = AnisetteClient(caBundle: caBundle, auditFile: auditFile)
         let grandSlam = GrandSlamAuth(caBundle: caBundle, auditFile: auditFile)
         let secondFactor = SecondFactor(caBundle: caBundle, auditFile: auditFile)
@@ -229,6 +237,7 @@ public struct AppleAccount {
     }
 
     private func developerCredentials(email: String) throws -> (adsid: String, token: String) {
+        guard !rejectedSessions.contains(Self.accountPath(email)) else { throw SessionExpired() }
         guard let account = try vault.json(Self.accountPath(email)), let adsid = Self.identifier(account["adsid"]), !adsid.isEmpty,
               let token = account["auth_token"] as? String, !token.isEmpty else {
             throw EngineFailure("Phiên Apple thiếu thông tin xác thực. Đăng nhập lại trong MacLoadly.")
@@ -245,6 +254,10 @@ public struct AppleAccount {
             throw EngineFailure("Dịch vụ trả lỗi HTTP \(result.status).")
         }
         if let code = result.resultCode {
+            if Int(code) == SessionExpired.code {
+                rejectedSessions.insert(Self.accountPath(email))
+                throw SessionExpired()
+            }
             throw DeveloperRejection(code: Int(code), reason: result.resultMessage ?? "")
         }
         guard let payload = result.payload else { throw Self.invalidSession }
@@ -252,9 +265,23 @@ public struct AppleAccount {
     }
 
     private func signIn(email: String, password: String, verified: Bool) async throws -> [String: Any] {
-        let wire = try await headers()
-        let reply = try await authenticate(.init(operation: .authenticate, email: email, password: password,
-                                                 context: nil, headers: wire.fields, userAgent: wire.agent))
+        func start(_ wire: (fields: [String: String], agent: String)) async throws -> GrandSlamAuth.Result {
+            try await authenticate(.init(operation: .authenticate, email: email, password: password,
+                                         context: nil, headers: wire.fields, userAgent: wire.agent))
+        }
+        var wire = try await headers()
+        let reply: GrandSlamAuth.Result
+        do {
+            reply = try await start(wire)
+        } catch let failure as GrandSlamAuth.ServiceUnavailable where failure.step == .start {
+            // Only restart before a password proof is sent. Never replay a proof, a code or a token request.
+            let delay = failure.retryAfter ?? 3
+            guard delay <= 5 else { throw failure }
+            try await Task.sleep(for: .seconds(max(1, delay)))
+            try Task.checkCancellation()
+            wire = try await headers()
+            reply = try await start(wire)
+        }
         let session = try Self.dictionary(reply.payload)
         if let challenge = reply.challenge {
             if verified {
@@ -283,6 +310,7 @@ public struct AppleAccount {
         stored["GsIdmsToken"] = session["GsIdmsToken"] as? String
         stored["auth_token_expiry"] = details["expiry"] as? NSNumber
         try vault.writeJSON(stored, to: path)
+        rejectedSessions.remove(path)
         try vault.writeJSON(["email": email], to: Self.activePath)
         vault.remove(Self.pendingPath)
         return ["login_status": "authenticated"]

@@ -18,6 +18,44 @@ public struct GrandSlamAuth {
         var challenge: String?
     }
 
+    enum Step: String {
+        case start = "init", complete, appToken = "apptokens"
+    }
+
+    struct ServiceUnavailable: LocalizedError {
+        let step: Step
+        let retryAfter: Int?
+
+        init(step: Step, headers: [String: String], now: Date = Date()) {
+            self.step = step
+            guard let value = headers.first(where: { $0.key.caseInsensitiveCompare("Retry-After") == .orderedSame })?
+                .value.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                retryAfter = nil
+                return
+            }
+            if let seconds = Int(value), seconds >= 0 {
+                retryAfter = seconds
+            } else {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+                retryAfter = formatter.date(from: value).map { max(0, Int(ceil($0.timeIntervalSince(now)))) }
+            }
+        }
+
+        var errorDescription: String? {
+            let operation: String
+            switch step {
+            case .start: operation = "khởi tạo phiên đăng nhập"
+            case .complete: operation = "xác thực tài khoản"
+            case .appToken: operation = "cấp phiên cho MacLoadly"
+            }
+            let wait = retryAfter.flatMap { $0 > 0 ? "sau \($0) giây" : nil } ?? "sau vài phút"
+            return "Apple tạm thời không thể \(operation) (HTTP 503). Hãy thử lại \(wait)."
+        }
+    }
+
     private static let endpoint = "https://gsa.apple.com/grandslam/GsService2"
     private static let app = "com.apple.gs.xcode.auth"
     private let send: (AppleNetwork.Request) async throws -> AppleNetwork.Reply
@@ -46,8 +84,8 @@ public struct GrandSlamAuth {
 
     private func authenticate(email: String, password: String, command: Command) async throws -> Result {
         let srp = try SecureRemotePassword(username: email, testSecret: testSecret)
-        let initial = try await exchange(["A2k": srp.publicKey, "ps": ["s2k", "s2k_fo"],
-                                          "u": email, "o": "init"], command: command)
+        let initial = try await exchange(.start, ["A2k": srp.publicKey, "ps": ["s2k", "s2k_fo"],
+                                                  "u": email], command: command)
         guard let salt = initial["s"] as? Data, let rounds = initial["i"] as? UInt32,
               let serverKey = initial["B"] as? Data, let continuation = initial["c"] else {
             throw AuthError.invalid
@@ -60,8 +98,8 @@ public struct GrandSlamAuth {
             format = "s2k"
         }
         let proof = try srp.respond(salt: salt, serverPublic: serverKey, password: password, rounds: rounds, format: format)
-        let completed = try await exchange(["c": continuation, "M1": proof.client, "u": email,
-                                            "o": "complete"], command: command)
+        let completed = try await exchange(.complete, ["c": continuation, "M1": proof.client, "u": email],
+                                           command: command)
         guard let serverProof = completed["M2"] as? Data, let encrypted = completed["spd"] as? Data else { throw AuthError.invalid }
         let key = try proof.verify(serverProof)
         let session = try Self.decryptSession(encrypted, key: key)
@@ -83,8 +121,8 @@ public struct GrandSlamAuth {
         guard let adsid = session["adsid"] as? String, let continuation = session["c"],
               let identityToken = session["GsIdmsToken"] else { throw AuthError.invalid }
         let checksum = Self.hmac(Data(("apptokens" + adsid + Self.app).utf8), key: key)
-        let result = try await exchange(["u": adsid, "app": [Self.app], "c": continuation,
-                                         "t": identityToken, "checksum": checksum, "o": "apptokens"], command: command)
+        let result = try await exchange(.appToken, ["u": adsid, "app": [Self.app], "c": continuation,
+                                                   "t": identityToken, "checksum": checksum], command: command)
         guard let encrypted = result["et"] as? Data else { throw AuthError.invalid }
         let tokens = try Self.decryptTokens(encrypted, key: key)
         guard let token = (tokens["t"] as? [String: Any])?[Self.app] as? [String: Any],
@@ -94,16 +132,20 @@ public struct GrandSlamAuth {
         return Result(payload: try Self.serialize(resultFields, format: .binary))
     }
 
-    private func exchange(_ fields: [String: Any], command: Command) async throws -> [String: Any] {
+    private func exchange(_ step: Step, _ fields: [String: Any], command: Command) async throws -> [String: Any] {
         var client: [String: Any] = ["bootstrap": true, "icscrec": true, "pbe": false, "prkgen": true,
                                     "svct": "iCloud", "loc": command.headers["X-Apple-Locale"] ?? "en_US"]
         for (key, value) in command.headers where key != "X-MMe-Client-Info" { client[key] = value }
-        let payload = ["Header": ["Version": "1.0.1"], "Request": ["cpd": client].merging(fields) { _, new in new }]
+        var request = fields
+        request["o"] = step.rawValue
+        request["cpd"] = client
+        let payload = ["Header": ["Version": "1.0.1"], "Request": request]
         let headers = ["Content-Type": "text/x-xml-plist", "Accept": "*/*",
                        "User-Agent": command.userAgent ?? "akd/1.0 CFNetwork/808.1.4",
                        "X-MMe-Client-Info": command.headers["X-MMe-Client-Info"] ?? ""]
         let reply = try await send(AppleNetwork.Request(url: Self.endpoint, method: "POST", headers: headers,
                                                         body: Self.serialize(payload), timeout: 30))
+        if reply.status == 503 { throw ServiceUnavailable(step: step, headers: reply.headers) }
         guard (200..<300).contains(reply.status) else { throw AuthError.http(reply.status) }
         guard let response = try Self.plist(reply.body)["Response"] as? [String: Any] else { throw AuthError.invalid }
         let status = response["Status"] as? [String: Any] ?? response
