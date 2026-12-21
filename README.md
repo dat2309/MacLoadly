@@ -53,7 +53,15 @@ MacLoadly giữ nguyên định dạng dữ liệu để mở được thư vi�
 - `session-v2.enc` lưu phiên Apple và khóa ký đã mã hóa. `session.key` chứa khóa mở phiên tự động. Cả hai file có quyền `0600`. Đăng xuất xóa dữ liệu phiên khỏi kho.
 - `network-audit.jsonl` ghi tên miền, đường dẫn API và kết quả kiểm tra chính sách mạng. Mật khẩu, mã xác thực và token đi qua luồng xác thực Apple trong Swift.
 
-Nếu Apple báo lỗi 7460 do đã có chứng chỉ Development đang dùng, nhập lại file .p12 tương ứng. MacLoadly chỉ thu hồi chứng chỉ khi bạn chọn và xác nhận trong giao diện. Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
+### Khi Apple từ chối cấp thêm chứng chỉ (7460)
+
+Một chứng chỉ được Apple liệt kê chỉ dùng để ký khi MacLoadly có khóa riêng tương ứng. **Đăng xuất** sẽ xóa khóa ký của tài khoản khỏi MacLoadly. Khi cần làm mới phiên, chọn **Đăng nhập lại** để giữ khóa.
+
+1. Chọn đúng tài khoản đã ký app. Nếu có bản sao chứa cả chứng chỉ và khóa riêng, chọn **Nhập .p12…** trên app bị lỗi hoặc **Tài khoản Apple → Nhập chứng chỉ Xcode…**. Sau khi nhập thành công, bấm **Gia hạn**.
+2. Nếu thiếu bản sao, kiểm tra máy từng ký hoặc bản sao lưu trước khi đăng xuất. Xem [hướng dẫn của Apple về xuất danh tính ký](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates).
+3. Nếu không thể khôi phục khóa, chỉ thu hồi chứng chỉ khi đã xác định không còn cần đến nó. [Thu hồi làm mất hiệu lực các provisioning profile chứa chứng chỉ đó](https://developer.apple.com/help/account/certificates/revoke-a-certificate/). MacLoadly chỉ thu hồi khi bạn chọn và xác nhận trong giao diện.
+
+Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
 
 ## Mã nguồn
 

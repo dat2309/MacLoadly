@@ -917,6 +917,7 @@ struct ContentView: View {
 
     @State private var removeTarget: ManagedApp?
     @State private var confirmingRemoval = false
+    @State private var confirmingLogout = false
 
     @State private var section: Section = .install
     @State private var checkIntervalDraft = ""
@@ -1018,6 +1019,14 @@ struct ContentView: View {
         }
         .sheet(item: $loginSheet) { prompt in
             LoginView(reauthenticationEmail: prompt.email).environmentObject(model)
+        }
+        .alert("Đăng xuất và xóa khóa ký trên Mac?", isPresented: $confirmingLogout) {
+            Button("Hủy", role: .cancel) {}
+            Button("Đăng xuất và xóa khóa ký", role: .destructive) {
+                Task { await model.perform("logout") }
+            }
+        } message: {
+            Text("Đăng xuất sẽ xóa khóa ký của tài khoản này khỏi MacLoadly. Chứng chỉ trên Apple vẫn còn. Nếu chỉ cần làm mới phiên, hãy chọn Hủy rồi bấm Đăng nhập lại để giữ khóa ký.")
         }
 
         .alert("Ngừng quản lý ứng dụng?", isPresented: $confirmingRemoval, presenting: removeTarget)
@@ -1376,7 +1385,7 @@ struct ContentView: View {
                     .disabled(model.busy)
                 if active {
                     Button {
-                        Task { await model.perform("logout") }
+                        confirmingLogout = true
                     } label: {
                         Label("Đăng xuất", systemImage: "rectangle.portrait.and.arrow.right")
                             .foregroundStyle(MacLoadlyTheme.danger)
@@ -1688,6 +1697,8 @@ struct ContentView: View {
             status = ("Chưa sẵn sàng", "exclamationmark.triangle.fill", MacLoadlyTheme.warning)
         case _ where app.needsAppleLogin:
             status = ("Cần đăng nhập lại", "person.crop.circle.badge.exclamationmark", MacLoadlyTheme.warning)
+        case _ where app.needsSigningIdentity:
+            status = ("Cần khóa ký", "key", MacLoadlyTheme.warning)
         default:
             status = ("Sẵn sàng", "checkmark.circle.fill", MacLoadlyTheme.success)
         }
@@ -1739,6 +1750,17 @@ struct ContentView: View {
                 if let saved = savedAccounts.first(where: { EngineVault.accountSlug($0.email) == app.signing_account }) {
                     Button("Đăng nhập lại") { loginSheet = LoginPrompt(email: saved.email) }
                         .help(saved.email)
+                }
+            } else if app.needsSigningIdentity, !isMissingSigningAccount {
+                Text(AppleProvisioning.SigningIdentityRequired.message)
+                    .font(.caption).foregroundStyle(MacLoadlyTheme.warning)
+                if let active = model.library?.account.email, EngineVault.accountSlug(active) == app.signing_account {
+                    HStack {
+                        Button("Nhập .p12…", action: chooseIdentity)
+                        Button("Quản lý chứng chỉ…") { certificateSheet = true }
+                    }
+                } else {
+                    Button("Chọn tài khoản đã ký app") { section = .appleAccount }
                 }
             } else if isDeviceReady, !isMissingSigningAccount, let error = app.last_error, !error.isEmpty {
                 Text("Lỗi lần gia hạn trước — \(cleanSavedErrorMessage(error))")

@@ -24,6 +24,15 @@ struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
         Self.isSessionError(code: last_error_code, message: last_error)
     }
 
+    var needsSigningIdentity: Bool {
+        Self.isSigningError(code: last_error_code, message: last_error)
+    }
+
+    static func isSigningError(code: Int?, message: String?) -> Bool {
+        if let code { return code == AppleProvisioning.SigningIdentityRequired.code }
+        return message?.hasPrefix("Apple đã có chứng chỉ Development đang dùng.") == true
+    }
+
     static func isSessionError(code: Int?, message: String?) -> Bool {
         if let code { return code == AppleAccount.SessionExpired.code }
         // Older libraries only saved the localized developer error.
@@ -100,15 +109,27 @@ struct LibraryStore: Sendable {
         return state
     }
 
-    func clearSessionErrors(for email: String, in state: [String: Any]) throws {
+    enum Recovery {
+        case login
+        case signingIdentity(team: String)
+    }
+
+    func clearResolvedErrors(_ recovery: Recovery, for email: String, in state: inout [String: Any]) throws {
         guard var apps = state["apps"] as? [[String: Any]] else { return }
         let slug = EngineVault.accountSlug(email)
         var changed = false
         for index in apps.indices {
             let app = apps[index]
-            guard app["signing_account"] as? String == slug,
-                  ManagedApp.isSessionError(code: app["last_error_code"] as? Int,
-                                            message: app["last_error"] as? String) else { continue }
+            guard app["signing_account"] as? String == slug else { continue }
+            let code = app["last_error_code"] as? Int
+            let message = app["last_error"] as? String
+            switch recovery {
+            case .login:
+                guard ManagedApp.isSessionError(code: code, message: message) else { continue }
+            case .signingIdentity(let team):
+                guard app["team_id"] as? String == team,
+                      ManagedApp.isSigningError(code: code, message: message) else { continue }
+            }
             apps[index]["last_error"] = ""
             apps[index].removeValue(forKey: "last_error_code")
             apps[index]["retry_after"] = NSNull()
@@ -119,6 +140,7 @@ struct LibraryStore: Sendable {
             var updated = state
             updated["apps"] = apps
             try saveLocked(updated)
+            state = updated
         }
     }
 

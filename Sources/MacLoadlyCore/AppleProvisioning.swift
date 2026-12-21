@@ -2,6 +2,12 @@ import Foundation
 import Security
 
 public final class AppleProvisioning {
+    public struct SigningIdentityRequired: LocalizedError {
+        public static let code = 7460
+        public static let message = "MacLoadly không có khóa ký phù hợp và Apple từ chối cấp thêm chứng chỉ. Nhập file .p12 chứa khóa riêng hoặc kiểm tra chứng chỉ trong Tài khoản Apple."
+        public var errorDescription: String? { Self.message }
+    }
+
     public enum Step: Equatable, Sendable {
         case selectingAccount
         case checkingTeam
@@ -42,6 +48,7 @@ public final class AppleProvisioning {
     static let machineName = "MacLoad"
     private let account: AppleAccount
     private var teams: [String: String] = [:]
+    private var rejectedRequests: [String: Set<String>] = [:]
 
     public init(account: AppleAccount) { self.account = account }
 
@@ -115,6 +122,8 @@ public final class AppleProvisioning {
                 return record.material
             }
         }
+        // A renewal batch can include several apps signed by the same account and team.
+        guard rejectedRequests[slug]?.contains(team) != true else { throw SigningIdentityRequired() }
         progress(.generatingSigningKey)
         let generated = try SigningKey.newRequest(commonName: Self.machineName)
         let requestID = UUID().uuidString
@@ -122,9 +131,10 @@ public final class AppleProvisioning {
             progress(.requestingCertificate)
             account.invalidateCertificateList(email: email)
             try await submitCSR(generated.request, machineID: requestID, team: team, email: email)
-        } catch let rejection as DeveloperRejection where rejection.code == 7460 ||
+        } catch let rejection as DeveloperRejection where rejection.code == SigningIdentityRequired.code ||
             rejection.reason.localizedCaseInsensitiveContains("already have a current") {
-            throw EngineFailure("Apple đã có chứng chỉ Development đang dùng. Nhập file .p12 của chứng chỉ vào phiên MacLoadly để ký tiếp.")
+            rejectedRequests[slug, default: []].insert(team)
+            throw SigningIdentityRequired()
         }
         progress(.checkingIssuedCertificate)
         let updated = try await account.listCertificates(team: team, email: email)

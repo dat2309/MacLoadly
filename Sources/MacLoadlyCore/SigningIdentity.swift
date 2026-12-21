@@ -35,7 +35,8 @@ public struct SigningIdentity: Codable {
 
     static let invalidPKCS12 = EngineFailure("Không mở được .p12. Kiểm tra mật khẩu và file xuất từ Xcode.")
 
-    public static func importFile(_ url: URL, password: String, account: AppleAccount) async throws {
+    @discardableResult
+    public static func importFile(_ url: URL, password: String, account: AppleAccount) async throws -> (email: String, team: String) {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let material = try decodePKCS12(file.read(upToCount: 1_048_577) ?? Data(), password: password)
@@ -50,6 +51,7 @@ public struct SigningIdentity: Codable {
         }
         let identity = Self(team: team, serial: serial, key_pem: material.key_pem, cert_der: material.cert_der)
         account.vault.write(try JSONEncoder().encode(identity), to: path(EngineVault.accountSlug(email)))
+        return (email, team)
     }
 
     public func validate(team expectedTeam: String, certificates: Data, now: Date = Date()) throws {

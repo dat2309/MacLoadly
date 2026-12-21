@@ -296,7 +296,7 @@ actor NativeBackend {
                                                  code: fields["code"] as? String, phoneID: phoneID)
             if result["login_status"] as? String == "authenticated" {
                 if let previous { try account.select(email: previous) }
-                try store.clearSessionErrors(for: email, in: state)
+                try store.clearResolvedErrors(.login, for: email, in: &state)
             }
             return result
         case "request_sms":
@@ -316,7 +316,8 @@ actor NativeBackend {
             guard let path = fields["p12"] as? String, let password = fields["password"] as? String else {
                 throw EngineFailure("Chọn file .p12 và nhập mật khẩu.")
             }
-            try await SigningIdentity.importFile(URL(fileURLWithPath: path), password: password, account: account)
+            let imported = try await SigningIdentity.importFile(URL(fileURLWithPath: path), password: password, account: account)
+            try store.clearResolvedErrors(.signingIdentity(team: imported.team), for: imported.email, in: &state)
         case "track_installed":
             try await trackInstalled(fields, in: &state)
         case "install_signed", "install":
@@ -595,6 +596,9 @@ actor NativeBackend {
             return .installed(try JSONSerialization.data(withJSONObject: latest))
         } catch is AppleAccount.SessionExpired {
             return .failed(AppleAccount.SessionExpired.message, code: AppleAccount.SessionExpired.code)
+        } catch is AppleProvisioning.SigningIdentityRequired {
+            return .failed(AppleProvisioning.SigningIdentityRequired.message,
+                           code: AppleProvisioning.SigningIdentityRequired.code)
         } catch {
             return .failed(Self.safe(error))
         }
