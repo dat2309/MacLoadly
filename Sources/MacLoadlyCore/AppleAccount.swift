@@ -30,30 +30,40 @@ public final class AppleAccount {
     private static let pendingPath = "session/pending.json"
     private static let activePath = "session/active.json"
     private static let accountsPath = "session/accounts"
-    private static let anisettePath = "anisette/remote-v3.json"
+    private static let preferredPath = "anisette/preferred.json"
+    private let server: AnisetteServer?
+
+    public var preferredServer: AnisetteServer {
+        if let server { return server }
+        if let host = (try? vault.json(Self.preferredPath))?["host"] as? String,
+           let saved = AnisetteServer(rawValue: host) { return saved }
+        return .stikStore
+    }
 
     let vault: EngineVault
-    private let fetchAnisette: (AnisetteClient.State?) async -> AnisetteClient.Result
+    private let fetchAnisette: (AnisetteServer, AnisetteClient.State?) async -> AnisetteClient.Result
     private let authenticate: (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result
     private let verify: (SecondFactor.Command) async -> SecondFactor.Result
     private let developer: (DeveloperPortal.Command) async throws -> DeveloperPortal.Result
     // One account client per backend operation, shared by all devices in a renewal batch.
     private var rejectedSessions: Set<String> = []
 
-    public convenience init(vault: EngineVault, caBundle: URL, auditFile: URL) {
-        let anisette = AnisetteClient(caBundle: caBundle, auditFile: auditFile)
+    public convenience init(vault: EngineVault, caBundle: URL, auditFile: URL, server: AnisetteServer? = nil) {
         let grandSlam = GrandSlamAuth(caBundle: caBundle, auditFile: auditFile)
         let secondFactor = SecondFactor(caBundle: caBundle, auditFile: auditFile)
         let portal = DeveloperPortal(caBundle: caBundle, auditFile: auditFile)
-        self.init(vault: vault, fetchAnisette: { await anisette.fetch(cached: $0) },
-                  authenticate: grandSlam.run, verify: { await secondFactor.run($0) }, developer: portal.run)
+        self.init(vault: vault, server: server, fetchAnisette: { server, cached in
+            await AnisetteClient(server: server, caBundle: caBundle, auditFile: auditFile).fetch(cached: cached)
+        }, authenticate: grandSlam.run, verify: { await secondFactor.run($0) }, developer: portal.run)
     }
 
-    init(vault: EngineVault, fetchAnisette: @escaping (AnisetteClient.State?) async -> AnisetteClient.Result,
+    init(vault: EngineVault, server: AnisetteServer? = nil,
+         fetchAnisette: @escaping (AnisetteServer, AnisetteClient.State?) async -> AnisetteClient.Result,
          authenticate: @escaping (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result,
          verify: @escaping (SecondFactor.Command) async -> SecondFactor.Result,
          developer: @escaping (DeveloperPortal.Command) async throws -> DeveloperPortal.Result) {
         self.vault = vault
+        self.server = server
         self.fetchAnisette = fetchAnisette
         self.authenticate = authenticate
         self.verify = verify
@@ -133,9 +143,9 @@ public final class AppleAccount {
             let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
             let pending = try loadPending()
             let checked = try await verification(.checkCode, pending: pending, email: email, phoneID: phoneID, code: code)
-            let headers = checked.needsVerification == true ? try await headers().fields : nil
+            let headers = checked.needsVerification == true ? try await headers(using: pending?.server).fields : nil
             _ = try await verification(.verifyCode, pending: pending, email: email, phoneID: phoneID, code: code, headers: headers)
-            return try await signIn(email: email, password: password, verified: true)
+            return try await signIn(email: email, password: password, verified: true, pinned: pending?.server)
         }
         vault.remove(Self.pendingPath)
         return try await signIn(email: email, password: password, verified: false)
@@ -145,7 +155,7 @@ public final class AppleAccount {
         let email = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let reserved = try await verification(.reserveSMS, pending: loadPending(), email: email, phoneID: phoneID)
         let reply = try await verification(.sendSMS, pending: reserved.pending, email: email,
-                                           phoneID: phoneID, headers: headers().fields)
+                                           phoneID: phoneID, headers: headers(using: reserved.pending?.server).fields)
         return try Self.loginResponse(reply)
     }
 
@@ -264,12 +274,12 @@ public final class AppleAccount {
         return try Self.dictionary(payload)
     }
 
-    private func signIn(email: String, password: String, verified: Bool) async throws -> [String: Any] {
-        func start(_ wire: (fields: [String: String], agent: String)) async throws -> GrandSlamAuth.Result {
+    private func signIn(email: String, password: String, verified: Bool, pinned: AnisetteServer? = nil) async throws -> [String: Any] {
+        func start(_ wire: LoginHeaders) async throws -> GrandSlamAuth.Result {
             try await authenticate(.init(operation: .authenticate, email: email, password: password,
                                          context: nil, headers: wire.fields, userAgent: wire.agent))
         }
-        var wire = try await headers()
+        var wire = try await headers(using: pinned)
         let reply: GrandSlamAuth.Result
         do {
             reply = try await start(wire)
@@ -279,7 +289,7 @@ public final class AppleAccount {
             guard delay <= 5 else { throw failure }
             try await Task.sleep(for: .seconds(max(1, delay)))
             try Task.checkCancellation()
-            wire = try await headers()
+            wire = try await headers(using: pinned, excluding: wire.server)
             reply = try await start(wire)
         }
         let session = try Self.dictionary(reply.payload)
@@ -291,9 +301,9 @@ public final class AppleAccount {
             let supported = ["trustedDeviceSecondaryAuth", "secondaryAuth"].contains(challenge)
             let pending = SecondFactor.Pending(email: email, adsid: Self.identifier(session["adsid"]) ?? "",
                                                idms: session["GsIdmsToken"] as? String ?? "",
-                                               created_at: Date().timeIntervalSince1970)
+                                               created_at: Date().timeIntervalSince1970, server: wire.server)
             if supported, pending.adsid.isEmpty || pending.idms.isEmpty { throw Self.invalidSession }
-            let challengeHeaders = supported ? try await headers().fields : nil
+            let challengeHeaders = supported ? try await headers(using: wire.server).fields : nil
             let result = try await verification(.begin, pending: pending, challenge: challenge, headers: challengeHeaders)
             return try Self.loginResponse(result)
         }
@@ -335,15 +345,43 @@ public final class AppleAccount {
         return result
     }
 
-    private func headers() async throws -> (fields: [String: String], agent: String) {
-        let cache = try vault.read(Self.anisettePath).map { try JSONDecoder().decode(AnisetteClient.State.self, from: $0) }
-        let result = await fetchAnisette(cache)
-        if let provisioned = result.provisioned {
-            var payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(provisioned)) as? [String: Any] ?? [:]
-            payload["server"] = "https://" + AppleNetwork.anisetteHost
-            try vault.writeJSON(payload, to: Self.anisettePath)
+    private typealias LoginHeaders = (fields: [String: String], agent: String, server: AnisetteServer)
+
+    private func headers(using pinned: AnisetteServer? = nil, excluding previous: AnisetteServer? = nil) async throws -> LoginHeaders {
+        let first = preferredServer
+        let candidates: [AnisetteServer]
+        if let fixed = pinned ?? server {
+            candidates = [fixed]
+        } else {
+            candidates = ([first] + AnisetteServer.allCases.filter { $0 != first }).filter { $0 != previous }
         }
-        guard let signed = result.fetched else { throw EngineFailure(result.error ?? "Không tạo được dữ liệu anisette.") }
+        var failures: [String] = []
+        for candidate in candidates {
+            try Task.checkCancellation()
+            let cache = try vault.read(candidate.cachePath).flatMap { data -> AnisetteClient.State? in
+                let state = try JSONDecoder().decode(AnisetteClient.State.self, from: data)
+                return state.belongs(to: candidate) ? state : nil
+            }
+            let result = await fetchAnisette(candidate, cache)
+            try Task.checkCancellation()
+            if var provisioned = result.provisioned {
+                provisioned.server = candidate.endpoint
+                vault.write(try JSONEncoder().encode(provisioned), to: candidate.cachePath)
+            }
+            if let signed = result.fetched {
+                if server == nil, pinned == nil, candidate != first {
+                    try vault.writeJSON(["host": candidate.rawValue], to: Self.preferredPath)
+                }
+                return loginHeaders(signed, server: candidate)
+            }
+            let message = result.error ?? "Không tạo được dữ liệu anisette."
+            failures.append("\(candidate.name): \(message)")
+            if !result.canTryAnotherServer { break }
+        }
+        throw EngineFailure(failures.joined(separator: "\n"))
+    }
+
+    private func loginHeaders(_ signed: AnisetteClient.Headers, server: AnisetteServer) -> LoginHeaders {
         var fields = signed.headers
         let zone = TimeZone.current
         let name = zone.abbreviation() ?? ""
@@ -354,7 +392,7 @@ public final class AppleAccount {
         let tag = [locale.language.languageCode?.identifier, locale.region?.identifier].compactMap { $0 }.joined(separator: "_")
         fields["X-Apple-Locale"] = tag.range(of: #"^[a-z]{2,3}_[A-Z]{2}$"#, options: .regularExpression) == nil ? "en_US" : tag
         fields["X-MMe-Client-Info"] = signed.client_info
-        return (fields, signed.user_agent)
+        return (fields, signed.user_agent, server)
     }
 
     private func knownAccounts() -> [[String: Any]] {

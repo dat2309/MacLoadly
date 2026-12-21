@@ -12,6 +12,12 @@ public struct AnisetteClient {
     public struct State: Codable, Sendable {
         let identifier: Data
         var adi_pb: Data?
+        var server: String?
+
+        func belongs(to candidate: AnisetteServer) -> Bool {
+            // Only the original jkcoxson cache can predate the server tag.
+            (server ?? AnisetteServer.jkcoxson.endpoint) == candidate.endpoint
+        }
 
         private var uuid: UUID { identifier.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) } }
         var deviceID: String { uuid.uuidString.lowercased() }
@@ -35,6 +41,9 @@ public struct AnisetteClient {
         public let fetched: Headers?
         public let provisioned: State?
         public let error: String?
+        var canTryAnotherServer = false
+
+        private enum CodingKeys: CodingKey { case fetched, provisioned, error }
     }
 
     private struct Identity: Decodable {
@@ -44,15 +53,16 @@ public struct AnisetteClient {
 
     private let get: (AppleNetwork.Request) async throws -> AppleNetwork.Reply
     private let connect: () throws -> AnisetteSocket
-    private static let endpoint = "https://" + AppleNetwork.anisetteHost
+    private let server: AnisetteServer
 
-    public init(caBundle: URL, auditFile: URL) {
-        self.init(request: { try await AppleNetwork.send($0, caBundle: caBundle, auditFile: auditFile) },
-                  connect: { try AppleNetwork.provisioningSocket(caBundle: caBundle, auditFile: auditFile) })
+    public init(server: AnisetteServer = .jkcoxson, caBundle: URL, auditFile: URL) {
+        self.init(server: server, request: { try await AppleNetwork.send($0, caBundle: caBundle, auditFile: auditFile) },
+                  connect: { try AppleNetwork.provisioningSocket(server: server, caBundle: caBundle, auditFile: auditFile) })
     }
 
-    init(request: @escaping (AppleNetwork.Request) async throws -> AppleNetwork.Reply,
+    init(server: AnisetteServer = .jkcoxson, request: @escaping (AppleNetwork.Request) async throws -> AppleNetwork.Reply,
          connect: @escaping () throws -> AnisetteSocket) {
+        self.server = server
         self.get = request
         self.connect = connect
     }
@@ -60,7 +70,9 @@ public struct AnisetteClient {
     public func fetch(cached: State?) async -> Result {
         var provisioned: State?
         do {
-            if let cached, cached.identifier.count != 16 { throw ProtocolError.invalidState }
+            if let cached, cached.identifier.count != 16 || !cached.belongs(to: server) {
+                throw ProtocolError.invalidState
+            }
             let identity = try await clientIdentity()
             var state = try cached ?? State.generate()
             if state.adi_pb?.isEmpty != false {
@@ -77,18 +89,30 @@ public struct AnisetteClient {
             }
             return Result(fetched: result, provisioned: provisioned, error: nil)
         } catch let error as ProtocolError {
-            return Result(fetched: nil, provisioned: provisioned, error: error.localizedDescription)
+            return Result(fetched: nil, provisioned: provisioned, error: error.localizedDescription,
+                          canTryAnotherServer: error == .unavailable || error == .needsProvisioning || error == .socket)
         } catch let error as AppleNetwork.Failure {
-            return Result(fetched: nil, provisioned: provisioned, error: error.message)
+            return Result(fetched: nil, provisioned: provisioned, error: error.message,
+                          canTryAnotherServer: error.kind == .connection || error.kind == .timeout)
+        } catch let error as URLError {
+            return Result(fetched: nil, provisioned: provisioned, error: ProtocolError.unavailable.localizedDescription,
+                          canTryAnotherServer: [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                                                .badServerResponse].contains(error.code))
         } catch {
             return Result(fetched: nil, provisioned: provisioned, error: ProtocolError.unavailable.localizedDescription)
         }
     }
 
+    public func checkClientInfo() async throws -> Int {
+        let start = ProcessInfo.processInfo.systemUptime
+        _ = try await clientIdentity()
+        return Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+    }
+
     private func clientIdentity() async throws -> Identity {
         let response = try await get(AppleNetwork.Request(
-            url: Self.endpoint + "/v3/client_info", method: "GET", headers: ["User-Agent": "EmLoad"],
-            body: nil, timeout: 20
+            url: server.endpoint + "/v3/client_info", method: "GET", headers: ["User-Agent": "EmLoad"],
+            body: nil, timeout: 8
         ))
         guard response.status == 200,
               let identity = try? JSONDecoder().decode(Identity.self, from: response.body),
@@ -108,13 +132,13 @@ public struct AnisetteClient {
     private func headers(_ state: State, identity: Identity) async throws -> Headers {
         guard let adi = state.adi_pb, !adi.isEmpty else { throw ProtocolError.invalidState }
         let response = try await get(AppleNetwork.Request(
-            url: Self.endpoint + "/v3/get_headers", method: "POST",
+            url: server.endpoint + "/v3/get_headers", method: "POST",
             headers: ["User-Agent": "EmLoad", "Content-Type": "application/json"],
             body: JSONSerialization.data(withJSONObject: ["identifier": state.identifier.base64EncodedString(),
                                                             "adi_pb": adi.base64EncodedString()]), timeout: 20
         ))
         guard response.status == 200,
-              let raw = try JSONSerialization.jsonObject(with: response.body) as? [String: Any] else {
+              let raw = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any] else {
             throw ProtocolError.unavailable
         }
         if raw["result"] as? String == "GetHeadersError", let message = raw["message"] as? String,
@@ -142,8 +166,8 @@ public struct AnisetteClient {
             let remaining = max(0.1, deadline - ProcessInfo.processInfo.systemUptime)
             let text = try await socket.receive(timeout: firstMessage ? min(20, remaining) : remaining)
             firstMessage = false
-            guard let message = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
-                throw ProtocolError.provisioning
+            guard let message = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                throw ProtocolError.socket
             }
             switch message["result"] as? String {
             case "GiveIdentifier":
@@ -160,25 +184,32 @@ public struct AnisetteClient {
                 guard let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count <= 65_536 else {
                     throw ProtocolError.invalidState
                 }
-                return State(identifier: state.identifier, adi_pb: bytes)
+                return State(identifier: state.identifier, adi_pb: bytes, server: server.endpoint)
             default:
-                throw ProtocolError.provisioning
+                throw ProtocolError.socket
             }
         }
-        throw ProtocolError.provisioning
+        throw ProtocolError.socket
     }
 
     private func appleProvisioning(
         _ path: String, request: [String: String], state: State, identity: Identity
     ) async throws -> [String: Any] {
-        let response = try await get(AppleNetwork.Request(
+        let request = try AppleNetwork.Request(
             url: "https://gsa.apple.com/grandslam/MidService/" + path, method: "POST",
             headers: ["Content-Type": "text/x-xml-plist", "Accept": "*/*", "User-Agent": identity.user_agent,
                       "X-MMe-Client-Info": identity.client_info, "X-Apple-I-MD-LU": state.mdLU,
                       "X-Mme-Device-Id": state.deviceID],
             body: PropertyListSerialization.data(fromPropertyList: ["Header": [String: String](), "Request": request],
                                                   format: .xml, options: 0), timeout: 20
-        ))
+        )
+        // An Apple outage should not start provisioning on every provider.
+        let response: AppleNetwork.Reply
+        do {
+            response = try await get(request)
+        } catch let failure as AppleNetwork.Failure where failure.kind == .connection || failure.kind == .timeout {
+            throw ProtocolError.provisioning
+        }
         guard (200..<300).contains(response.status),
               let parsed = try PropertyListSerialization.propertyList(from: response.body, format: nil) as? [String: Any],
               let reply = parsed["Response"] as? [String: Any] else {
@@ -203,13 +234,13 @@ public struct AnisetteClient {
     }
 
     private enum ProtocolError: LocalizedError {
-        case invalidState, randomness, provisioning, unavailable, needsProvisioning
+        case invalidState, randomness, provisioning, socket, unavailable, needsProvisioning
 
         var errorDescription: String? {
             switch self {
             case .invalidState: return "Dữ liệu anisette không hợp lệ."
             case .randomness: return "Không tạo được định danh máy cho anisette."
-            case .provisioning: return "Không hoàn tất provisioning với Apple và anisette."
+            case .provisioning, .socket: return "Không hoàn tất provisioning với Apple và anisette."
             case .unavailable, .needsProvisioning: return "Dịch vụ anisette chưa trả dữ liệu hợp lệ."
             }
         }

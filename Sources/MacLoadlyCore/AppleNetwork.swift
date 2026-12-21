@@ -2,8 +2,27 @@ import Darwin
 import Foundation
 import Security
 
+public enum AnisetteServer: String, CaseIterable, Codable, Sendable {
+    case stikStore = "ani.stikstore.app"
+    case jkcoxson = "mac-ani.jkcoxson.com"
+    case sideStore = "new.ani.sidestore.io"
+
+    public var name: String {
+        switch self {
+        case .stikStore: return "StikStore (Mac)"
+        case .jkcoxson: return "jkcoxson (Mac)"
+        case .sideStore: return "SideStore (New)"
+        }
+    }
+
+    var endpoint: String { "https://" + rawValue }
+    var cachePath: String {
+        // The original cache belongs exclusively to jkcoxson.
+        self == .jkcoxson ? "anisette/remote-v3.json" : "anisette/\(rawValue)-v3.json"
+    }
+}
+
 public enum AppleNetwork {
-    public static let anisetteHost = "mac-ani.jkcoxson.com"
 
     public struct Request: Decodable, Sendable {
         public let url: String
@@ -51,7 +70,6 @@ public enum AppleNetwork {
         "ios/revokeDevelopmentCert.action", "ios/listAppIds.action", "ios/addAppId.action",
         "ios/downloadTeamProvisioningProfile.action"
     ]
-    private static let anisetteWebSocket = "wss://" + anisetteHost + "/v3/provisioning_session"
     private static let blockedHeaders: Set<String> = ["authorization", "cookie", "security-code", "proxy-authorization"]
     // URLSession calculates the routing and framing headers from the approved URL and body.
     private static let transportHeaders: Set<String> = [
@@ -109,8 +127,9 @@ public enum AppleNetwork {
         return Reply(status: http.statusCode, headers: headers, body: data)
     }
 
-    static func provisioningSocket(caBundle: URL, auditFile: URL) throws -> AnisetteSocket {
-        guard let url = URL(string: anisetteWebSocket) else {
+    static func provisioningSocket(server: AnisetteServer, caBundle: URL, auditFile: URL) throws -> AnisetteSocket {
+        let anisetteHost = server.rawValue
+        guard let url = URL(string: "wss://" + anisetteHost + "/v3/provisioning_session") else {
             throw Failure(kind: .policy, message: "Địa chỉ dịch vụ provisioning không hợp lệ.")
         }
         try audit("allowed", route: Route(url: url, host: anisetteHost, method: "WSS", path: url.path), in: auditFile)
@@ -172,7 +191,7 @@ public enum AppleNetwork {
                     throw blocked
                 }
             }
-        case anisetteHost:
+        case _ where AnisetteServer(rawValue: host) != nil:
             guard !hasQuery else { throw blocked }
             let required: Set<String>
             switch (method, path) {
@@ -295,7 +314,7 @@ private final class TrustDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
               let anchors = systemRoots as? [SecCertificate], !anchors.isEmpty else {
             throw AppleNetwork.Failure(kind: .tls, message: "Không đọc được CA hệ thống của macOS.")
         }
-        if host == AppleNetwork.anisetteHost {
+        if AnisetteServer(rawValue: host) != nil {
             self.anchors = anchors as CFArray
             return
         }

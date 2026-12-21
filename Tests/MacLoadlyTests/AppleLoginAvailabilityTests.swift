@@ -39,7 +39,7 @@ final class AppleLoginAvailabilityTests: XCTestCase {
                 XCTAssertNil(cpd["X-MMe-Client-Info"])
                 throw CancellationError()
             }
-            let account = AppleAccount(vault: EngineVault(), fetchAnisette: { _ in await anisette.fetch(cached: cached) },
+            let account = AppleAccount(vault: EngineVault(), fetchAnisette: { _, _ in await anisette.fetch(cached: cached) },
                                        authenticate: auth.run, verify: { _ in XCTFail(); return .init() },
                                        developer: { _ in throw CancellationError() })
             do {
@@ -53,10 +53,10 @@ final class AppleLoginAvailabilityTests: XCTestCase {
     private func account(vault: EngineVault = EngineVault(),
                          authenticate: @escaping (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result) -> AppleAccount {
         var counter = 0
-        return AppleAccount(vault: vault, fetchAnisette: { _ in
+        return AppleAccount(vault: vault, fetchAnisette: { server, _ in
             counter += 1
             return .init(fetched: .init(headers: ["X-Apple-I-MD": "test-\(counter)"], client_info: "test",
-                                        user_agent: "test"), provisioned: nil, error: nil)
+                                        user_agent: server.rawValue), provisioned: nil, error: nil)
         }, authenticate: authenticate, verify: { _ in
             XCTFail("No 2FA request expected")
             return .init()
@@ -70,6 +70,7 @@ final class AppleLoginAvailabilityTests: XCTestCase {
         var headers: [String] = []
         let client = account { command in
             headers.append(try XCTUnwrap(command.headers["X-Apple-I-MD"]))
+            XCTAssertEqual(command.userAgent, headers.count == 1 ? AnisetteServer.stikStore.rawValue : AnisetteServer.jkcoxson.rawValue)
             if headers.count == 1 {
                 throw GrandSlamAuth.ServiceUnavailable(step: .start, headers: ["retry-after": "1"])
             }

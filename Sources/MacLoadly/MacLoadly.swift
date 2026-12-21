@@ -85,6 +85,7 @@ enum BackendError: LocalizedError {
 }
 
 enum Backend {
+    static let serverKey = "anisetteServer"
     // All requests sharing this vault are serialized by OperationLock.
     private static let vault = EngineVault()
     static let smokeDataRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -112,6 +113,18 @@ enum Backend {
         }
     }
 
+    // This read-only check never opens the session vault or starts provisioning.
+    static func checkAnisette(_ server: AnisetteServer) async throws -> Int {
+        try checkBundleSignature()
+        guard let resources = Bundle.main.resourceURL else {
+            throw BackendError.message("Không tìm thấy thư mục Resources.")
+        }
+        let root = isSmokeTest ? smokeDataRoot : OperationLock.dataRoot
+        let client = AnisetteClient(server: server, caBundle: resources.appendingPathComponent("security/apple-ca.pem"),
+                                    auditFile: root.appendingPathComponent("network-audit.jsonl"))
+        return try await client.checkClientInfo()
+    }
+
     static func request(
         _ fields: [String: Any], progress: (@Sendable (OperationProgress) -> Void)? = nil
     ) async throws -> Data {
@@ -123,11 +136,12 @@ enum Backend {
                 throw BackendError.message("Không tìm thấy thư mục Resources.")
             }
             let smoke = isSmokeTest
+            let server = smoke ? nil : UserDefaults.standard.string(forKey: serverKey).flatMap(AnisetteServer.init(rawValue:))
             let root = smoke ? smokeDataRoot : OperationLock.dataRoot
             return try await OperationLock.withAsyncLock(at: root) {
                 let coordinator = NativeBackend(
                     root: root, resources: resources, vault: vault,
-                    bonjour: fields["bonjour"] as? [[String: Any]] ?? [])
+                    bonjour: fields["bonjour"] as? [[String: Any]] ?? [], server: server)
                 let file = root.appendingPathComponent("session-v2.enc")
                 try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
                 return try await vault.withPersistence(to: file) {
@@ -1398,6 +1412,10 @@ struct ContentView: View {
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 16) {
+            AnisettePicker()
+                .disabled(model.busy)
+                .padding(16)
+                .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Tự gia hạn khi iPhone kết nối")
@@ -2058,6 +2076,89 @@ struct CertificateView: View {
     }
 }
 
+private struct AnisettePicker: View {
+    @AppStorage(Backend.serverKey) private var selection = "automatic"
+    @State private var showingChecks = false
+    var onChange: () -> Void = {}
+
+    private var servers: [AnisetteServer] {
+        AnisetteServer(rawValue: selection).map { [$0] } ?? AnisetteServer.allCases
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Máy chủ anisette", systemImage: "server.rack")
+                Spacer()
+                Picker("Máy chủ anisette", selection: Binding(get: { selection }, set: { value in
+                    selection = value
+                    onChange()
+                })) {
+                    Text("Tự động").tag("automatic")
+                    ForEach(AnisetteServer.allCases, id: \.self) { server in
+                        Text(server.name).tag(server.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 168)
+                Button("Kiểm tra") { showingChecks = true }
+                    .popover(isPresented: $showingChecks) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Kết nối anisette").font(.headline)
+                            ForEach(servers, id: \.self) { server in
+                                AnisetteCheckRow(server: server)
+                            }
+                            Divider()
+                            Text("Thời gian phản hồi của /v3/client_info. Phép đo này chưa xác nhận được khả năng đăng nhập Apple.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(16).frame(width: 338)
+                    }
+            }
+            Group {
+                if let server = AnisetteServer(rawValue: selection) {
+                    Text("Chỉ dùng \(server.rawValue) để đăng nhập, ký và gia hạn.")
+                } else {
+                    Text("Tự chuyển khi gặp lỗi giữa các máy chủ \(servers.map(\.rawValue).joined(separator: ", ")).")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct AnisetteCheckRow: View {
+    let server: AnisetteServer
+    @State private var milliseconds: Int?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(server.name)
+                Spacer()
+                if let milliseconds {
+                    Label("\(milliseconds) ms", systemImage: "checkmark.circle.fill")
+                        .monospacedDigit().foregroundStyle(MacLoadlyTheme.success)
+                } else if failure == nil {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            if let failure {
+                Text(failure).font(.caption).foregroundStyle(MacLoadlyTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task {
+            milliseconds = nil
+            failure = nil
+            do { milliseconds = try await Backend.checkAnisette(server) }
+            catch { if !Task.isCancelled { failure = error.localizedDescription } }
+        }
+    }
+}
+
 struct LoginView: View {
     var isRequired = false
     var reauthenticationEmail: String?
@@ -2096,9 +2197,9 @@ struct LoginView: View {
                 "Phiên Apple và khóa ký được lưu trong kho mã hóa. Mật khẩu Apple và mã 2FA chỉ dùng trong lúc xác thực."
             )
             .font(.callout).foregroundStyle(.secondary)
-            Text(
-                "Xác thực cần Apple và mac-ani.jkcoxson.com để tạo dữ liệu anisette. Dịch vụ anisette nhận định danh máy và dữ liệu provisioning; không nhận email, mật khẩu hay token đăng nhập Apple trong luồng đã rà soát."
-            )
+            AnisettePicker { acknowledged = false }
+                .disabled(model.busy || awaitingCode)
+            Text("Máy chủ anisette nhận định danh máy và dữ liệu provisioning riêng. Chỉ Apple nhận email, mật khẩu, mã 2FA và token đăng nhập.")
             .font(.caption).foregroundStyle(.secondary)
             if let reauthenticationEmail {
                 Label(reauthenticationEmail, systemImage: "person.crop.circle")
@@ -2357,7 +2458,7 @@ struct MacLoadlyApp: App {
                     let data = try await Backend.request(["action": "status"])
                     let status = try JSONDecoder().decode(Library.self, from: data)
                     guard !status.account.signed_in,
-                        status.security.anisette_provider == "mac-ani.jkcoxson.com"
+                        status.security.anisette_provider == AnisetteServer.stikStore.rawValue
                     else {
                         throw BackendError.message("Kết quả smoke test không hợp lệ.")
                     }

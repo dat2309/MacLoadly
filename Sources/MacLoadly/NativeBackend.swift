@@ -255,7 +255,7 @@ actor NativeBackend {
     private var vaultWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(root: URL, resources: URL, vault: EngineVault, bonjour: [[String: Any]],
-         transport: NativeDeviceTransport? = nil, account: AppleAccount? = nil) {
+         transport: NativeDeviceTransport? = nil, account: AppleAccount? = nil, server: AnisetteServer? = nil) {
         self.root = root
         self.store = LibraryStore(root: root)
         self.vault = vault
@@ -265,7 +265,7 @@ actor NativeBackend {
         self.caBundle = caBundle
         intermediate = resources.appendingPathComponent("security/AppleWWDRCAG3.cer")
         let client = account ?? AppleAccount(vault: vault, caBundle: caBundle,
-                                             auditFile: root.appendingPathComponent("network-audit.jsonl"))
+                                             auditFile: root.appendingPathComponent("network-audit.jsonl"), server: server)
         self.account = client
         provisioning = AppleProvisioning(account: client)
     }
@@ -369,7 +369,7 @@ actor NativeBackend {
         reply["account"] = ["signed_in": email != nil, "email": email ?? "",
                             "xcode_identity": SigningIdentity.hasImported(email: email, vault: vault)]
         reply["accounts"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(account.savedAccounts()))
-        reply["security"] = ["anisette_provider": AppleNetwork.anisetteHost]
+        reply["security"] = ["anisette_provider": account.preferredServer.rawValue]
         return reply
     }
 

@@ -12,7 +12,7 @@ final class RenewalSessionTests: XCTestCase {
             try vault.writeJSON(["email": email, "adsid": "123", "auth_token": token, "team_id": "TEAM"],
                                 to: "session/accounts/\(EngineVault.accountSlug(email)).json")
         }
-        return AppleAccount(vault: vault, fetchAnisette: { _ in
+        return AppleAccount(vault: vault, fetchAnisette: { _, _ in
             .init(fetched: .init(headers: [:], client_info: "test", user_agent: "test"), provisioned: nil, error: nil)
         }, authenticate: { command in
             switch command.operation {

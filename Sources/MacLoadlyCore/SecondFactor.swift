@@ -19,6 +19,7 @@ public struct SecondFactor {
         var phones: [Phone]?
         var last_attempt: TimeInterval?
         var phone_id: UInt32?
+        var server: AnisetteServer?
     }
 
     public struct Command: Decodable, Sendable {

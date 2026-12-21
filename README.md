@@ -16,7 +16,15 @@ Mở `MacLoadly.xcodeproj` bằng Xcode có Swift 5.9 trở lên. Chọn scheme 
 4. Trong **Cài IPA**, chọn thiết bị, bấm **Chọn IPA…** rồi chọn chế độ ký lại hoặc cài bằng chữ ký có sẵn. Xem hạn ký trong **App đã quản lý**.
 5. Trong **Cài đặt**, bật **Tự gia hạn khi iPhone kết nối**. Chọn **Bật bảng điều khiển khi khởi động** nếu muốn MacLoadly tự mở khi đăng nhập macOS.
 
-Nếu Apple trả **HTTP 503** khi khởi tạo phiên đăng nhập, MacLoadly thử lại một lần sau 3 giây hoặc theo thời gian chờ Apple yêu cầu. Nếu Apple yêu cầu chờ hơn 5 giây, app hiển thị thời gian chờ để bạn chủ động thử lại. App không tự gửi lại mã 2FA. Nếu lỗi kéo dài, kiểm tra [trạng thái dịch vụ Apple](https://www.apple.com/support/systemstatus/) và thử lại sau.
+### Chọn máy chủ anisette
+
+Chọn **Máy chủ anisette** trên màn hình đăng nhập hoặc trong **Cài đặt**. MacLoadly ghi nhớ lựa chọn trên Mac và áp dụng cho đăng nhập, ký và gia hạn của mọi tài khoản.
+
+- **Tự động** là mặc định. App thử StikStore (Mac), jkcoxson (Mac), rồi SideStore (New) khi không kết nối được hoặc máy chủ trả dữ liệu anisette không hợp lệ. Sau khi chuyển thành công, app ưu tiên máy chủ đã cấp dữ liệu cho lần sau.
+- **Chọn thủ công** để chỉ dùng một máy chủ. Muốn đổi máy chủ khi đang chờ mã 2FA, hãy quay lại bước đăng nhập.
+- **Kiểm tra** đo thời gian phản hồi của `/v3/client_info` trên máy chủ đã chọn hoặc cả ba máy chủ ở chế độ tự động. Kết quả chỉ cho biết khả năng kết nối và đọc thông tin công khai. Apple vẫn có thể từ chối đăng nhập.
+
+Nếu Apple trả **HTTP 503** khi khởi tạo phiên đăng nhập, MacLoadly thử lại một lần sau 3 giây hoặc theo thời gian chờ Apple yêu cầu. Ở chế độ tự động, app thử máy chủ khác trước khi bước xác thực mật khẩu bắt đầu. Khi đã vào luồng 2FA, app giữ nguyên máy chủ. Nếu Apple yêu cầu chờ hơn 5 giây, app hiển thị thời gian chờ để bạn chủ động thử lại. App không tự gửi lại mã 2FA. Nếu lỗi kéo dài, kiểm tra [trạng thái dịch vụ Apple](https://www.apple.com/support/systemstatus/) và thử lại sau.
 
 ### Kết nối Wi-Fi
 

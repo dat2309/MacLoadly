@@ -12,7 +12,9 @@ Bộ ký mở khóa trong bộ nhớ và kiểm tra chứng chỉ, team, thời 
 
 Luồng đăng nhập và provisioning chỉ gọi các API Apple và anisette đã định tuyến. Các kết nối dùng TLS với chứng chỉ của macOS và các CA Apple cần thiết được đóng gói. App chặn chuyển hướng HTTP và ghi tên miền, phương thức cùng đường dẫn API trong audit log. Với yêu cầu đăng nhập GrandSlam, app ghi thêm mã trạng thái HTTP, không ghi header hay nội dung yêu cầu và phản hồi. Với bước lấy số tin cậy và gửi SMS, nhật ký còn ghi thời điểm, số lượt gửi mà URLSession quan sát được và mã phản hồi HTTP.
 
-Anisette tại `mac-ani.jkcoxson.com` nhận định danh máy và dữ liệu provisioning anisette. Email, mật khẩu, mã xác thực và token dành cho Apple đi qua các API Apple. App áp dụng thời hạn và khoảng chờ gửi lại mã SMS trong luồng 2FA. Phiên đăng nhập, cấp chứng chỉ và gia hạn với tài khoản Apple thật cần được kiểm tra khi chạy trên thiết bị đích.
+MacLoadly chỉ cho phép anisette tại `ani.stikstore.app`, `mac-ani.jkcoxson.com` và `new.ani.sidestore.io`. Mỗi máy chủ nhận định danh máy và dữ liệu provisioning riêng, được lưu tách biệt trong kho mã hóa. Dữ liệu từ phiên bản cũ chỉ dùng lại cho jkcoxson. Nút **Kiểm tra** chỉ gửi GET đến `/v3/client_info`, không đọc kho phiên.
+
+Chế độ tự động có thể liên hệ cả ba máy chủ. Chọn thủ công để giới hạn kết nối anisette ở một máy chủ. App dừng khi xác minh TLS hoặc kiểm tra chính sách mạng thất bại. Email, mật khẩu, mã xác thực và token dành cho Apple đi qua các API Apple. App giữ nguyên máy chủ trong luồng 2FA và áp dụng thời hạn cùng khoảng chờ gửi lại mã SMS. Phiên đăng nhập, cấp chứng chỉ và gia hạn với tài khoản Apple thật cần được kiểm tra khi chạy trên thiết bị đích.
 
 ## Thiết bị
 
