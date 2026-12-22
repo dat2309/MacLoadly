@@ -34,7 +34,7 @@ App dò qua usbmuxd và Bonjour. Khi usbmuxd chưa liệt kê thiết bị, MacL
 
 ## Ký, cài và gia hạn
 
-- Khi ký lại, app dùng team Apple đang đăng nhập để đăng ký thiết bị, tạo App ID, lấy chứng chỉ và provisioning profile. Có thể nhập chứng chỉ P12 xuất từ Xcode nếu Apple liệt kê chứng chỉ đó trong team. Ký lại yêu cầu IPA chưa mã hóa FairPlay.
+- Khi ký lại, app đối chiếu chứng chỉ đã lưu với team tại Apple, đăng ký thiết bị, tạo App ID và lấy provisioning profile. Có thể nhập chứng chỉ P12 xuất từ Xcode nếu Apple liệt kê chứng chỉ đó trong team. Ký lại yêu cầu IPA chưa mã hóa FairPlay.
 - Chế độ **Dùng chữ ký có sẵn** kiểm tra provisioning profile còn hạn và có UDID thiết bị. Có thể thêm theo dõi app đã cài nếu Bundle ID của IPA khớp app trên thiết bị.
 - MacLoadly kiểm tra gia hạn khi mở app, khi Mac thức dậy và theo chu kỳ đặt trong **Cài đặt**, mặc định 30 phút. App bật **Tự gia hạn** được gia hạn khi còn dưới 48 giờ và iPhone đã kết nối. **Gia hạn** và **Gia hạn tất cả** có thể gia hạn thủ công khi app còn tối đa 7 ngày và iPhone sẵn sàng, kể cả trong thời gian chờ thử lại.
 - Trước khi đọc IPA để gia hạn, MacLoadly kiểm tra lại kết nối với iPhone. Nếu máy đã ngắt kết nối hoặc không phản hồi, MacLoadly bỏ qua các app trên máy đó trong lượt kiểm tra hiện tại, giữ nguyên số lần thất bại và lịch thử lại. Các thiết bị khác vẫn được xử lý.
@@ -50,16 +50,23 @@ MacLoadly giữ nguyên định dạng dữ liệu để mở được thư vi�
 
 - `~/Library/Application Support/NTDLoadly/library.json` lưu app, thiết bị, thời hạn và lịch thử lại.
 - Thư mục `IPAs` giữ bản sao IPA nguồn để dùng khi gia hạn.
-- `session-v2.enc` lưu phiên Apple và khóa ký đã mã hóa. `session.key` chứa khóa mở phiên tự động. Cả hai file có quyền `0600`. Đăng xuất xóa dữ liệu phiên khỏi kho.
+- `session-v2.enc` lưu phiên Apple đã mã hóa. `session.key` chứa khóa mở phiên tự động. Cả hai file có quyền `0600`.
+- Keychain trên Mac lưu riêng khóa ký và chứng chỉ theo tài khoản. **Đăng xuất** xóa phiên Apple và giữ khóa ký. Sau khi cài lại app trên cùng máy và đăng nhập lại, macOS có thể hỏi quyền truy cập Keychain. Nếu chuyển sang máy mới, hãy sao lưu .p12 trước.
 - `network-audit.jsonl` ghi tên miền, đường dẫn API và kết quả kiểm tra chính sách mạng. Mật khẩu, mã xác thực và token đi qua luồng xác thực Apple trong Swift.
 
-### Khi Apple từ chối cấp thêm chứng chỉ (7460)
+### Khôi phục và sao lưu khóa ký
 
-Một chứng chỉ được Apple liệt kê chỉ dùng để ký khi MacLoadly có khóa riêng tương ứng. **Đăng xuất** sẽ xóa khóa ký của tài khoản khỏi MacLoadly. Khi cần làm mới phiên, chọn **Đăng nhập lại** để giữ khóa.
+Chọn đúng tài khoản đã ký app, rồi mở **Tài khoản Apple → Quản lý chứng chỉ…**. Danh sách Keychain hiển thị các bản sao của MacLoadly trên máy. Danh sách Apple hiển thị chứng chỉ của team đang chọn.
 
-1. Chọn đúng tài khoản đã ký app. Nếu có bản sao chứa cả chứng chỉ và khóa riêng, chọn **Nhập .p12…** trên app bị lỗi hoặc **Tài khoản Apple → Nhập chứng chỉ Xcode…**. Sau khi nhập thành công, bấm **Gia hạn**.
-2. Nếu thiếu bản sao, kiểm tra máy từng ký hoặc bản sao lưu trước khi đăng xuất. Xem [hướng dẫn của Apple về xuất danh tính ký](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates).
-3. Nếu không thể khôi phục khóa, chỉ thu hồi chứng chỉ khi đã xác định không còn cần đến nó. [Thu hồi làm mất hiệu lực các provisioning profile chứa chứng chỉ đó](https://developer.apple.com/help/account/certificates/revoke-a-certificate/). MacLoadly chỉ thu hồi khi bạn chọn và xác nhận trong giao diện.
+1. Nếu từng dùng MacLoadly bản cũ, chọn **Khôi phục từ Keychain cũ…** và xác nhận. MacLoadly đối chiếu với Apple và chỉ sao chép khóa khớp chứng chỉ còn hiệu lực. Kho cũ được giữ nguyên.
+2. Nếu có bản sao chứa chứng chỉ và khóa riêng, chọn **Tài khoản Apple → Nhập chứng chỉ Xcode…**. Sau khi khôi phục hoặc nhập, bấm **Ký và cài** hoặc **Gia hạn**.
+3. Để sao lưu, chọn **Xuất .p12…**, đặt và xác nhận mật khẩu, rồi chọn tên file mới. **Xóa khóa…** chỉ xóa bản sao trong kho ký mới của MacLoadly. Hãy giữ file và mật khẩu ở nơi an toàn.
+
+### Khi cần xin chứng chỉ mới hoặc gặp mã 7460
+
+MacLoadly chỉ gửi yêu cầu cấp mới khi bạn chọn **Xin chứng chỉ mới…** và xác nhận tài khoản, team. Nếu đã có khóa dùng được, app dùng lại khóa đó. Tự gia hạn sẽ dừng ở bước thiếu khóa để bạn xử lý.
+
+Nếu Apple từ chối cấp thêm chứng chỉ, hãy kiểm tra kho cũ hoặc tìm file .p12 trên máy từng ký. Xem [hướng dẫn xuất danh tính ký của Apple](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates). Chỉ chọn **Thu hồi…** khi đã xác định không còn cần chứng chỉ đó. [Thu hồi làm mất hiệu lực các provisioning profile chứa chứng chỉ](https://developer.apple.com/help/account/certificates/revoke-a-certificate/).
 
 Xem [ghi chú bảo mật](SECURITY.md) để biết cách MacLoadly xử lý kết nối Apple và anisette.
 

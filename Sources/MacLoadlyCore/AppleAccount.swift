@@ -41,6 +41,7 @@ public final class AppleAccount {
     }
 
     let vault: EngineVault
+    let signingStore: SigningStore
     private let fetchAnisette: (AnisetteServer, AnisetteClient.State?) async -> AnisetteClient.Result
     private let authenticate: (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result
     private let verify: (SecondFactor.Command) async -> SecondFactor.Result
@@ -57,12 +58,13 @@ public final class AppleAccount {
         }, authenticate: grandSlam.run, verify: { await secondFactor.run($0) }, developer: portal.run)
     }
 
-    init(vault: EngineVault, server: AnisetteServer? = nil,
+    init(vault: EngineVault, server: AnisetteServer? = nil, signingStore: SigningStore = KeychainSigningStore(),
          fetchAnisette: @escaping (AnisetteServer, AnisetteClient.State?) async -> AnisetteClient.Result,
          authenticate: @escaping (GrandSlamAuth.Command) async throws -> GrandSlamAuth.Result,
          verify: @escaping (SecondFactor.Command) async -> SecondFactor.Result,
          developer: @escaping (DeveloperPortal.Command) async throws -> DeveloperPortal.Result) {
         self.vault = vault
+        self.signingStore = signingStore
         self.server = server
         self.fetchAnisette = fetchAnisette
         self.authenticate = authenticate
@@ -89,6 +91,10 @@ public final class AppleAccount {
 
     public func logout() throws {
         guard let email = try activeEmail() else { return }
+        let slug = EngineVault.accountSlug(email)
+        if vault.contains(SigningIdentity.path(slug)) || vault.contains("signing/\(slug)/certificate.json") {
+            _ = try signingRecords(email: email)
+        }
         if knownAccounts().count == 1 {
             vault.removeAll()
             return
@@ -228,7 +234,10 @@ public final class AppleAccount {
 
     func listCertificates(team: String, email: String) async throws -> [[String: Any]] {
         let result = try await request("ios/listAllDevelopmentCerts.action", team: team, email: email)
-        return result["certificates"] as? [[String: Any]] ?? []
+        guard let records = result["certificates"] as? [[String: Any]] else {
+            throw EngineFailure("Apple chưa trả về danh sách chứng chỉ hợp lệ. Hãy tải lại.")
+        }
+        return records
     }
 
     func invalidateCertificateList(email: String) {

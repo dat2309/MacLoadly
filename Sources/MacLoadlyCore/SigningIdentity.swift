@@ -8,6 +8,7 @@ public struct SigningIdentity: Codable {
     let key_pem: Data
     let cert_der: Data
 
+    @available(*, deprecated, message: "Only reports unmigrated session data. Use AppleAccount.localIdentities() for Keychain records.")
     public static func hasImported(email: String?, vault: EngineVault) -> Bool {
         guard let email, !email.isEmpty else { return false }
         return vault.contains(path(EngineVault.accountSlug(email)))
@@ -18,7 +19,7 @@ public struct SigningIdentity: Codable {
     public static func decodePKCS12(_ data: Data, password: String) throws -> Material {
         guard data.count <= 1_048_576 else { throw EngineFailure("File .p12 vượt quá giới hạn 1 MB.") }
         guard !password.utf8.contains(0) else { throw invalidPKCS12 }
-        let crypto = try PKCS12Decoder()
+        let crypto = try PKCS12Codec()
         let material = try crypto.decode(data, password: password)
         guard let certificate = SecCertificateCreateWithData(nil, material.cert_der as CFData),
               let start = CertificateReview.beginning(certificate), let end = CertificateReview.expiration(certificate),
@@ -31,6 +32,23 @@ public struct SigningIdentity: Codable {
     public struct Material: Codable, Sendable {
         let key_pem: Data
         let cert_der: Data
+
+        func identity() throws -> SecIdentity {
+            let key = try SigningKey.privateKey(key_pem)
+            guard let cert = SigningKey.certificate(cert_der), SigningKey.matches(key, cert),
+                  let identity = SecIdentityCreate(nil, cert, key) else {
+                throw EngineFailure("Khóa riêng không khớp với chứng chỉ.")
+            }
+            return identity
+        }
+
+        func export(password: String) throws -> Data {
+            guard !password.isEmpty, !password.utf8.contains(0) else {
+                throw EngineFailure("Đặt mật khẩu để bảo vệ file .p12.")
+            }
+            _ = try identity()
+            return try PKCS12Codec().encode(self, password: password)
+        }
     }
 
     static let invalidPKCS12 = EngineFailure("Không mở được .p12. Kiểm tra mật khẩu và file xuất từ Xcode.")
@@ -49,8 +67,10 @@ public struct SigningIdentity: Codable {
             && ($0["serialNumber"] as? String)?.isEmpty == false }), let serial = row["serialNumber"] as? String else {
             throw wrongTeam
         }
-        let identity = Self(team: team, serial: serial, key_pem: material.key_pem, cert_der: material.cert_der)
-        account.vault.write(try JSONEncoder().encode(identity), to: path(EngineVault.accountSlug(email)))
+        _ = try material.identity()
+        var saved = try account.signingRecords(email: email)
+        saved.insert(.init(team: team, serial: serial, imported: true, material: material))
+        try saved.save(slug: EngineVault.accountSlug(email), store: account.signingStore)
         return (email, team)
     }
 
@@ -76,7 +96,7 @@ public struct SigningIdentity: Codable {
     private static let wrongTeam = EngineFailure("Apple không liệt kê chứng chỉ này trong team mà MacLoadly đang dùng.")
 }
 
-private struct PKCS12Decoder {
+private struct PKCS12Codec {
     private typealias Decode = @convention(c) (UnsafeMutablePointer<OpaquePointer?>?, UnsafeMutablePointer<UnsafePointer<UInt8>?>?, Int) -> OpaquePointer?
     private typealias Parse = @convention(c) (OpaquePointer, UnsafePointer<CChar>, UnsafeMutablePointer<OpaquePointer?>,
                                             UnsafeMutablePointer<OpaquePointer?>, UnsafeMutablePointer<OpaquePointer?>?) -> Int32
@@ -93,6 +113,48 @@ private struct PKCS12Decoder {
             throw EngineFailure("macOS thiếu thư viện đọc PKCS#12.")
         }
         handle = loaded
+    }
+
+    // SecItemExport requires a Keychain-backed key on some macOS versions. Use the same
+    // in-memory codec as import so a backup never installs the identity into Xcode's keychain.
+    func encode(_ material: SigningIdentity.Material, password: String) throws -> Data {
+        defer { dlclose(handle) }
+        typealias MakeBIO = @convention(c) (UnsafeRawPointer?, Int32) -> OpaquePointer?
+        typealias FreeBIO = @convention(c) (OpaquePointer) -> Int32
+        typealias ReadKey = @convention(c) (OpaquePointer, OpaquePointer?, OpaquePointer?, OpaquePointer?) -> OpaquePointer?
+        typealias Create = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>?, OpaquePointer,
+            OpaquePointer, OpaquePointer?, Int32, Int32, Int32, Int32, Int32) -> OpaquePointer?
+        typealias Lookup = @convention(c) (UnsafePointer<CChar>) -> Int32
+        let makeBIO = try symbol("BIO_new_mem_buf", MakeBIO.self)
+        let freeBIO = try symbol("BIO_free", FreeBIO.self)
+        let readKey = try symbol("PEM_read_bio_PrivateKey", ReadKey.self)
+        let freeKey = try symbol("EVP_PKEY_free", Free.self)
+        let decodeCert = try symbol("d2i_X509", Decode.self)
+        let freeCert = try symbol("X509_free", Free.self)
+        let create = try symbol("PKCS12_create", Create.self)
+        let free = try symbol("PKCS12_free", Free.self)
+        let encode = try symbol("i2d_PKCS12", Encode.self)
+        let lookup = try symbol("OBJ_txt2nid", Lookup.self)
+        let failure = EngineFailure("Không tạo được bản sao .p12.")
+        let key = material.key_pem.withUnsafeBytes { buffer -> OpaquePointer? in
+            guard let count = Int32(exactly: buffer.count), let bio = makeBIO(buffer.baseAddress, count) else { return nil }
+            defer { _ = freeBIO(bio) }
+            return readKey(bio, nil, nil, nil)
+        }
+        guard let key else { throw failure }
+        defer { freeKey(key) }
+        let cert = material.cert_der.withUnsafeBytes { buffer in
+            var pointer = buffer.bindMemory(to: UInt8.self).baseAddress
+            return decodeCert(nil, &pointer, buffer.count)
+        }
+        guard let cert else { throw failure }
+        defer { freeCert(cert) }
+        let cipher = lookup("AES-256-CBC")
+        guard cipher > 0, let container = password.withCString({
+            create($0, nil, key, cert, nil, cipher, cipher, 100_000, 100_000, 0)
+        }) else { throw failure }
+        defer { free(container) }
+        return try serialize(container, with: encode)
     }
 
     func decode(_ input: Data, password: String) throws -> SigningIdentity.Material {

@@ -59,11 +59,27 @@ public final class EngineVault {
         items.removeValue(forKey: path)
     }
 
-    public func open(_ file: URL, keyFile: URL) throws {
+    public func open(_ file: URL, keyFile: URL, useKeychain: Bool = false) throws {
         guard key == nil else { return }
         let encoded = try Self.readFile(file)
         var material: Data
-        if let savedKey = try Self.readFile(keyFile) {
+        var startFresh = false
+        if useKeychain {
+            if let saved = try KeychainSessionKey.read() {
+                guard saved.count == 32 else { throw Self.invalidFile }
+                material = saved
+            } else {
+                // Only read from Keychain. If missing, start fresh so the user signs in again.
+                material = Data(count: 32)
+                let status = material.withUnsafeMutableBytes {
+                    SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
+                }
+                guard status == errSecSuccess else { throw Self.invalidFile }
+                try KeychainSessionKey.write(material)
+                guard try KeychainSessionKey.read() == material else { throw Self.invalidFile }
+                startFresh = true
+            }
+        } else if let savedKey = try Self.readFile(keyFile) {
             guard savedKey.count == 32 else { throw Self.invalidFile }
             material = savedKey
         } else {
@@ -79,7 +95,7 @@ public final class EngineVault {
         }
         defer { material.resetBytes(in: 0..<32) }
         let newKey = SymmetricKey(data: material)
-        if let encoded {
+        if let encoded, !startFresh {
             guard let envelope = try? JSONDecoder().decode(SealedVault.self, from: encoded),
                   envelope.version == 2,
                   let box = try? AES.GCM.SealedBox(combined: envelope.sealed),
@@ -157,6 +173,48 @@ public final class EngineVault {
         try handle.synchronize()
         try handle.close()
         guard rename(name, file.path) == 0 else { throw invalidFile }
+    }
+}
+
+private enum KeychainSessionKey {
+    private static let service = "vn.ntd.NTDLoadly.session.v2"
+    private static let account = "vault-key"
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
+    static func read() throws -> Data? {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = value as? Data else {
+            throw EngineFailure("Không đọc được khóa phiên trong Keychain (mã \(status)).")
+        }
+        return data
+    }
+
+    static func write(_ data: Data) throws {
+        let update = [kSecValueData as String: data] as CFDictionary
+        let result = SecItemUpdate(query as CFDictionary, update)
+        let status: OSStatus
+        if result == errSecItemNotFound {
+            var request = query
+            request[kSecAttrSynchronizable as String] = false
+            request[kSecAttrLabel as String] = "MacLoadly — Khóa phiên Apple"
+            request[kSecValueData as String] = data
+            status = SecItemAdd(request as CFDictionary, nil)
+        } else {
+            status = result
+        }
+        guard status == errSecSuccess else {
+            throw EngineFailure("Không lưu được khóa phiên vào Keychain (mã \(status)).")
+        }
     }
 }
 

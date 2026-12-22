@@ -29,7 +29,9 @@ struct ManagedApp: Decodable, Equatable, Identifiable, Sendable {
     }
 
     static func isSigningError(code: Int?, message: String?) -> Bool {
-        if let code { return code == AppleProvisioning.SigningIdentityRequired.code }
+        if let code {
+            return code == AppleProvisioning.SigningIdentityRequired.code || code == AppleProvisioning.MissingSigningKey.code
+        }
         return message?.hasPrefix("Apple đã có chứng chỉ Development đang dùng.") == true
     }
 
@@ -84,6 +86,7 @@ struct LibraryStore: Sendable {
         try OperationLock.withLock(at: root) {
             var state = try readLocked()
             var apps = state["apps"] as? [[String: Any]] ?? []
+            var removedIPAs = Set<String>()
             switch change {
             case .setAutomatic(let enabled):
                 state["automatic"] = enabled
@@ -92,10 +95,19 @@ struct LibraryStore: Sendable {
                     apps[index]["enabled"] = enabled
                 }
             case .forget(let id):
+                for app in apps where app["id"] as? String == id {
+                    if let path = app["source_ipa"] as? String, !path.isEmpty {
+                        removedIPAs.insert(path)
+                    }
+                }
                 apps.removeAll { $0["id"] as? String == id }
             }
             state["apps"] = apps
-            return try saveLocked(state)
+            let updated = try saveLocked(state)
+            if !removedIPAs.isEmpty {
+                pruneUnusedIPAs(removedIPAs, keeping: apps)
+            }
+            return updated
         }
     }
 
@@ -183,6 +195,16 @@ struct LibraryStore: Sendable {
             throw StoreError.invalidLibrary
         }
         return contents
+    }
+
+    private func pruneUnusedIPAs(_ candidates: Set<String>, keeping apps: [[String: Any]]) {
+        let folder = root.appendingPathComponent("IPAs", isDirectory: true).resolvingSymlinksInPath().path + "/"
+        let active = Set(apps.compactMap { ($0["source_ipa"] as? String).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } })
+        for candidate in candidates {
+            let resolved = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path
+            guard resolved.hasPrefix(folder), !active.contains(resolved) else { continue }
+            try? FileManager.default.removeItem(atPath: resolved)
+        }
     }
 
     private func replace(_ file: URL, with data: Data) throws {

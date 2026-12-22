@@ -7,12 +7,24 @@ final class RenewalSessionTests: XCTestCase {
     private let signer = "signer@example.invalid"
     private let other = "other@example.invalid"
 
-    private func makeAccount(vault: EngineVault, developer: @escaping (DeveloperPortal.Command) async throws -> DeveloperPortal.Result) throws -> AppleAccount {
+    private final class TestStore: SigningStore {
+        var items: [String: Data] = [:]
+        var v1: Data?
+        var failWrites = false
+        func read(_ slug: String) -> Data? { items[slug] }
+        func write(_ data: Data?, for slug: String) throws {
+            if failWrites { throw EngineFailure("Simulated Keychain failure") }
+            items[slug] = data
+        }
+        func legacy() -> Data? { v1 }
+    }
+
+    private func makeAccount(vault: EngineVault, signingStore: SigningStore = TestStore(), developer: @escaping (DeveloperPortal.Command) async throws -> DeveloperPortal.Result) throws -> AppleAccount {
         for (email, token) in [(signer, "expired"), (other, "valid")] {
             try vault.writeJSON(["email": email, "adsid": "123", "auth_token": token, "team_id": "TEAM"],
                                 to: "session/accounts/\(EngineVault.accountSlug(email)).json")
         }
-        return AppleAccount(vault: vault, fetchAnisette: { _, _ in
+        return AppleAccount(vault: vault, signingStore: signingStore, fetchAnisette: { _, _ in
             .init(fetched: .init(headers: [:], client_info: "test", user_agent: "test"), provisioned: nil, error: nil)
         }, authenticate: { command in
             switch command.operation {
@@ -67,9 +79,11 @@ final class RenewalSessionTests: XCTestCase {
         }
     }
 
-    func testCertificateLimitStopsRepeatedRequestsForSameSignerInOneBatch() async throws {
+    func testBatchNeverRequestsCertificatesAndExplicitRecoveryHandlesLimit() async throws {
         var submissions: [String] = []
-        let account = try makeAccount(vault: EngineVault()) { command in
+        let store = TestStore()
+        let vault = EngineVault()
+        let account = try makeAccount(vault: vault, signingStore: store) { command in
             switch command.endpoint {
             case "listTeams.action":
                 return .init(status: 200, payload: try AppleAccount.plist(["teams": [["teamId": "TEAM"]]]))
@@ -89,13 +103,186 @@ final class RenewalSessionTests: XCTestCase {
                 _ = try await provisioning.prepare(bundleID: "test.app", expectedTeam: "TEAM",
                                                    expectedAccount: EngineVault.accountSlug(email),
                                                    udid: "phone", deviceName: "test", appName: "test")
-                XCTFail("Expected a certificate limit")
-            } catch is AppleProvisioning.SigningIdentityRequired {}
+                XCTFail("Expected a missing signing key")
+            } catch is AppleProvisioning.MissingSigningKey {}
         }
-        XCTAssertEqual(submissions, ["expired", "valid"])
+        XCTAssertTrue(submissions.isEmpty)
+        XCTAssertTrue(store.items.isEmpty)
+        try account.select(email: signer)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = NativeBackend(root: root, resources: root, vault: vault, bonjour: [], account: account)
+        var fields: [String: Any] = ["action": "request_certificate", "team": "TEAM", "email": signer]
+        do {
+            _ = try await backend.run(fields)
+            XCTFail("Missing confirmation")
+        } catch is EngineFailure {}
+        XCTAssertTrue(submissions.isEmpty)
+        fields["confirmed"] = true
+        store.failWrites = true
+        do {
+            _ = try await backend.run(fields)
+            XCTFail("Key must persist before submission")
+        } catch is EngineFailure {}
+        XCTAssertTrue(submissions.isEmpty)
+        store.failWrites = false
+        do {
+            _ = try await backend.run(fields)
+            XCTFail("Expected a certificate limit")
+        } catch is AppleProvisioning.SigningIdentityRequired {}
+        XCTAssertEqual(submissions, ["expired"])
+    }
+
+    private func fixture(_ pem: Data) throws -> SigningIdentity.Material {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = ["req", "-x509", "-new", "-key", "/dev/stdin", "-subj", "/CN=Mock Signing/OU=TEAM",
+                             "-days", "2", "-outform", "DER"]
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: pem)
+        try input.fileHandleForWriting.close()
+        let der = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return .init(key_pem: pem, cert_der: der)
+    }
+
+    func testRestoreDeduplicatesLiveCertificateAndSurvivesLogout() async throws {
+        let store = TestStore()
+        let slug = EngineVault.accountSlug(signer)
+        let material = try fixture(SigningKey.newRequest(commonName: "test").pem)
+        let p12 = try material.export(password: "EmLoad")
+        let original = try AppleAccount.plist(["certificates": [["serialNumber": "42", "certContent": material.cert_der]]])
+        let legacy: [String: Any] = ["version": 1, "items": [
+            "signing/\(slug)/certificate.json": ["data": try JSONEncoder().encode(material).base64EncodedString()],
+            "signing/\(slug)/identity.p12": ["data": p12.base64EncodedString()],
+            "session/accounts/\(slug).json": ["data": Data("never copy".utf8).base64EncodedString()]]]
+        store.v1 = try JSONSerialization.data(withJSONObject: legacy)
+        let source = store.v1
+        var listed = false
+        let account = try makeAccount(vault: EngineVault(), signingStore: store) { command in
+            switch command.endpoint {
+            case "listTeams.action":
+                return .init(status: 200, payload: try AppleAccount.plist(["teams": [["teamId": "TEAM"]]]))
+            case "ios/listAllDevelopmentCerts.action":
+                return .init(status: 200, payload: try listed ? original : AppleAccount.plist(["certificates": []]))
+            default:
+                XCTFail("Unexpected operation \(command.endpoint)")
+                return .init(status: 500)
+            }
+        }
+        try account.select(email: signer)
+        let provisioning = AppleProvisioning(account: account)
+        do {
+            _ = try await provisioning.recoverSigningIdentity(email: signer, team: "TEAM", requestNew: false)
+            XCTFail("Unlisted identity must not be restored")
+        } catch is EngineFailure {}
+        XCTAssertTrue(store.items.isEmpty)
+        listed = true
+        _ = try await provisioning.recoverSigningIdentity(email: signer, team: "TEAM", requestNew: false)
+        _ = try await provisioning.recoverSigningIdentity(email: signer, team: "TEAM", requestNew: true)
+        XCTAssertEqual(store.v1, source)
+        let records = try account.signingRecords(email: signer)
+        XCTAssertEqual(records.identities.count, 1)
+        XCTAssertTrue(try account.signingRecords(email: other).identities.isEmpty)
+        let record = try XCTUnwrap(records.identities.first)
+        let rows: [[String: Any]] = [["serialNumber": "42", "certContent": material.cert_der]]
+        XCTAssertFalse(record.matches(team: "OTHER", rows: rows))
+        XCTAssertFalse(record.matches(team: "TEAM", rows: [["serialNumber": "42", "certContent": Data()]]))
+        XCTAssertTrue(record.matches(team: "TEAM", rows: rows))
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".p12")
+        defer { try? FileManager.default.removeItem(at: path) }
+        try account.manageLocalIdentity(email: signer, fingerprint: record.fingerprint, deleting: false,
+                                        destination: path, password: "backup")
+        let exported = try Data(contentsOf: path)
+        XCTAssertEqual(try SigningIdentity.decodePKCS12(exported, password: "backup").cert_der, material.cert_der)
+        XCTAssertThrowsError(try SigningIdentity.decodePKCS12(exported, password: "wrong"))
+        XCTAssertThrowsError(try account.manageLocalIdentity(email: signer, fingerprint: record.fingerprint,
+                                                            deleting: false, destination: path, password: "again"))
+        try account.logout()
+        try account.logout()
+        XCTAssertNil(try account.activeEmail())
+        let reopened = try makeAccount(vault: EngineVault(), signingStore: store) { _ in
+            XCTFail("Local operations should not contact Apple")
+            return .init(status: 500)
+        }
+        try reopened.select(email: signer)
+        XCTAssertEqual(try reopened.signingRecords(email: signer).identities.first?.fingerprint, record.fingerprint)
+        XCTAssertThrowsError(try reopened.manageLocalIdentity(email: other, fingerprint: record.fingerprint, deleting: true))
+        try reopened.manageLocalIdentity(email: signer, fingerprint: record.fingerprint, deleting: true)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertEqual(store.v1, source)
+        _ = try await account.login(email: signer, password: "test")
+        _ = try await SigningIdentity.importFile(path, password: "backup", account: account)
+        let imported = try XCTUnwrap(account.signingRecords(email: signer).identities.first)
+        XCTAssertTrue(imported.imported)
+        XCTAssertTrue(imported.matches(team: "TEAM", rows: rows))
+        XCTAssertEqual(try SigningIdentity.decodePKCS12(imported.material.export(password: "new-pass"),
+                                                        password: "new-pass").cert_der, material.cert_der)
+    }
+
+    func testPendingKeyRecoveredAfterSubmissionTimeout() async throws {
+        let store = TestStore()
+        var attempts = 0
+        let account = try makeAccount(vault: EngineVault(), signingStore: store) { command in
+            switch command.endpoint {
+            case "listTeams.action":
+                return .init(status: 200, payload: try AppleAccount.plist(["teams": [["teamId": "TEAM"]]]))
+            case "ios/listAllDevelopmentCerts.action":
+                return .init(status: 200, payload: try AppleAccount.plist(["certificates": []]))
+            case "ios/submitDevelopmentCSR.action":
+                attempts += 1
+                XCTAssertFalse(store.items.isEmpty)
+                throw URLError(.timedOut)
+            default:
+                XCTFail("Unexpected request")
+                return .init(status: 500)
+            }
+        }
+        try account.select(email: signer)
+        do {
+            _ = try await AppleProvisioning(account: account).recoverSigningIdentity(email: signer, team: "TEAM", requestNew: true)
+            XCTFail("Expected a timeout")
+        } catch is URLError {}
+        let pending = try XCTUnwrap(account.signingRecords(email: signer).pending["TEAM"])
+        let material = try fixture(pending.pem)
+        let rows: [[String: Any]] = [["serialNumber": "123", "certContent": material.cert_der]]
+        let saved = try AppleProvisioning(account: account).existingCertificate(team: "TEAM", email: signer, rows: rows)
+        XCTAssertEqual(saved?.material.cert_der, material.cert_der)
+        XCTAssertTrue(try account.signingRecords(email: signer).pending.isEmpty)
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testSessionMigrationBeforeLogoutKeepsOriginalOnWriteFailure() throws {
+        let vault = EngineVault()
+        let store = TestStore()
+        let account = try makeAccount(vault: vault, signingStore: store) { _ in
+            XCTFail("Unexpected network request")
+            return .init(status: 500)
+        }
+        try account.select(email: signer)
+        let material = try fixture(SigningKey.newRequest(commonName: "test").pem)
+        let path = SigningIdentity.path(EngineVault.accountSlug(signer))
+        let identity = SigningIdentity(team: "TEAM", serial: "42", key_pem: material.key_pem, cert_der: material.cert_der)
+        let data = try JSONEncoder().encode(identity)
+        vault.write(data, to: path)
+        store.failWrites = true
+        XCTAssertThrowsError(try account.logout())
+        XCTAssertEqual(try vault.read(path), data)
+        store.failWrites = false
+        try account.logout()
+        XCTAssertNil(try vault.read(path))
+        XCTAssertEqual(try account.signingRecords(email: signer).identities.first?.imported, true)
     }
 
     func testIdentityImportOnlyClearsSigningFailuresForMatchingTeamAndAccount() throws {
+        XCTAssertTrue(ManagedApp.isSigningError(code: AppleProvisioning.MissingSigningKey.code, message: nil))
+        XCTAssertNotEqual(AppleProvisioning.MissingSigningKey.code, AppleProvisioning.SigningIdentityRequired.code)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }

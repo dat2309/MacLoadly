@@ -241,7 +241,13 @@ public enum AppleNetwork {
         try? audit("sms_http", route: route, in: file, details: details)
     }
 
+    private static let auditSizeLimit: off_t = 5 * 1_048_576
+
     private static func audit(_ event: String, route: Route? = nil, in file: URL, details: [String: Any] = [:]) throws {
+        var info = stat()
+        if lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= auditSizeLimit {
+            rename(file.path, file.path + ".1")
+        }
         let descriptor = open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw Failure(kind: .policy, message: "Không ghi được nhật ký kết nối.") }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

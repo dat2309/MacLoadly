@@ -60,9 +60,6 @@ struct OperationProgress: Equatable, Sendable {
                 case .checkingTeam: return ("Đang kiểm tra team với Apple…", 32)
                 case .checkingCertificates: return ("Đang lấy danh sách chứng chỉ từ Apple…", 34)
                 case .validatingSigningIdentity: return ("Đang đối chiếu khóa ký với chứng chỉ…", 35)
-                case .generatingSigningKey: return ("Đang tạo khóa ký và yêu cầu cấp chứng chỉ…", 35)
-                case .requestingCertificate: return ("Đang xin chứng chỉ phát triển…", 36)
-                case .checkingIssuedCertificate: return ("Đang kiểm tra chứng chỉ vừa cấp…", 37)
                 case .checkingRegisteredDevice: return ("Đang kiểm tra iPhone đã đăng ký…", 38)
                 case .registeringDevice: return ("Đang đăng ký iPhone với Apple…", 40)
                 case .checkingAppID: return ("Đang tra cứu App ID…", 42)
@@ -245,7 +242,6 @@ actor NativeBackend {
     private let store: LibraryStore
     private let account: AppleAccount
     private let provisioning: AppleProvisioning
-    private let vault: EngineVault
     private let bonjour: [[String: Any]]
     private let transport: NativeDeviceTransport
     private let intermediate: URL
@@ -258,7 +254,6 @@ actor NativeBackend {
          transport: NativeDeviceTransport? = nil, account: AppleAccount? = nil, server: AnisetteServer? = nil) {
         self.root = root
         self.store = LibraryStore(root: root)
-        self.vault = vault
         self.bonjour = bonjour
         self.transport = transport ?? NativeDeviceTransport(vault: vault)
         let caBundle = resources.appendingPathComponent("security/apple-ca.pem")
@@ -292,15 +287,47 @@ actor NativeBackend {
         case "login":
             let email = fields["email"] as? String ?? ""
             let previous = fields["reauthenticate"] as? Bool == true ? try account.activeEmail() : nil
-            let result = try await account.login(email: email, password: fields["password"] as? String ?? "",
+            var result = try await account.login(email: email, password: fields["password"] as? String ?? "",
                                                  code: fields["code"] as? String, phoneID: phoneID)
             if result["login_status"] as? String == "authenticated" {
+                do {
+                    if let sync = try await provisioning.syncSigningIdentity(email: email) {
+                        result["signing_message"] = sync.message
+                        if sync.hasIdentity {
+                            try? store.clearResolvedErrors(.signingIdentity(team: sync.team), for: email, in: &state)
+                        }
+                    }
+                } catch {
+                    result["signing_message"] = "Chưa kiểm tra được chứng chỉ sau khi đăng nhập. Bạn có thể kiểm tra trong Quản lý chứng chỉ."
+                }
                 if let previous { try account.select(email: previous) }
                 try store.clearResolvedErrors(.login, for: email, in: &state)
             }
             return result
         case "request_sms":
             return try await account.sendSMS(email: fields["email"] as? String ?? "", phoneID: phoneID)
+        case "local_identities":
+            return try account.localIdentities()
+        case "export_identity", "delete_identity":
+            guard let email = fields["email"] as? String, let fingerprint = fields["fingerprint"] as? String,
+                  action != "delete_identity" || fields["confirmed"] as? Bool == true else {
+                throw EngineFailure("Chọn và xác nhận danh tính ký trước khi tiếp tục.")
+            }
+            try account.manageLocalIdentity(email: email, fingerprint: fingerprint, deleting: action == "delete_identity",
+                                            destination: (fields["path"] as? String).map { URL(fileURLWithPath: $0) },
+                                            password: fields["password"] as? String)
+            return [:]
+        case "restore_identity", "request_certificate":
+            guard let email = fields["email"] as? String, let team = fields["team"] as? String,
+                  fields["confirmed"] as? Bool == true else {
+                throw EngineFailure("Xác nhận tài khoản và team trước khi tiếp tục.")
+            }
+            let message = try await provisioning.recoverSigningIdentity(email: email, team: team,
+                                                                       requestNew: action == "request_certificate")
+            try store.clearResolvedErrors(.signingIdentity(team: team), for: email, in: &state)
+            var result = try await snapshot(state, devices: scanDevices())
+            result["signing_message"] = message
+            return result
         case "list_certificates", "revoke_certificate":
             let keys = ["email", "team", "serial", "fingerprint"]
             let selection = fields.filter { keys.contains($0.key) }.compactMapValues { $0 as? String }
@@ -367,8 +394,7 @@ actor NativeBackend {
     private func snapshot(_ state: [String: Any], devices: NativeDeviceTransport.Scan) throws -> [String: Any] {
         var reply = state.merging(deviceFields(devices)) { _, updated in updated }
         let email = try account.activeEmail()
-        reply["account"] = ["signed_in": email != nil, "email": email ?? "",
-                            "xcode_identity": SigningIdentity.hasImported(email: email, vault: vault)]
+        reply["account"] = ["signed_in": email != nil, "email": email ?? ""]
         reply["accounts"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(account.savedAccounts()))
         reply["security"] = ["anisette_provider": account.preferredServer.rawValue]
         return reply
@@ -418,7 +444,7 @@ actor NativeBackend {
             reporter.report(.savingInstallation)
             try upsert(entry, adopted: false, in: &state)
         } catch {
-            if error is IPAInputFailure { throw error }
+            if error is IPAInputFailure || error is AppleProvisioning.MissingSigningKey { throw error }
             if phase == "DEVICE", let code = reporter.installationErrorCode { phase = code }
             let labels = ["READ_IPA": "đọc IPA", "CACHE_IPA": "sao chép IPA vào thư viện",
                           "DEVICE": "kiểm tra kết nối iPhone", "PROVISION": "xin chứng chỉ/profile từ Apple",
@@ -596,9 +622,8 @@ actor NativeBackend {
             return .installed(try JSONSerialization.data(withJSONObject: latest))
         } catch is AppleAccount.SessionExpired {
             return .failed(AppleAccount.SessionExpired.message, code: AppleAccount.SessionExpired.code)
-        } catch is AppleProvisioning.SigningIdentityRequired {
-            return .failed(AppleProvisioning.SigningIdentityRequired.message,
-                           code: AppleProvisioning.SigningIdentityRequired.code)
+        } catch is AppleProvisioning.MissingSigningKey {
+            return .failed(AppleProvisioning.MissingSigningKey.message, code: AppleProvisioning.MissingSigningKey.code)
         } catch {
             return .failed(Self.safe(error))
         }

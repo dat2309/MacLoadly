@@ -17,7 +17,6 @@ struct Phone: Decodable, Equatable, Identifiable {
 struct Account: Decodable, Equatable {
     var signed_in: Bool
     var email: String
-    var xcode_identity: Bool?
 }
 struct TrustedPhone: Decodable, Identifiable {
     var id: Int
@@ -28,6 +27,7 @@ struct LoginReply: Decodable {
     var method: String?
     var phones: [TrustedPhone]?
     var destination: String?
+    var signing_message: String?
 }
 struct SecurityStatus: Decodable, Equatable { var anisette_provider: String }
 struct DeviceSnapshot: Decodable {
@@ -143,7 +143,7 @@ enum Backend {
                     root: root, resources: resources, vault: vault,
                     bonjour: fields["bonjour"] as? [[String: Any]] ?? [], server: server)
                 let file = root.appendingPathComponent("session-v2.enc")
-                try vault.open(file, keyFile: root.appendingPathComponent("session.key"))
+                try vault.open(file, keyFile: root.appendingPathComponent("session.key"), useKeychain: true)
                 return try await vault.withPersistence(to: file) {
                     try await coordinator.run(fields, progress: progress)
                 }
@@ -428,8 +428,9 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
                 } else {
                     data = try await Backend.request(request)
                 }
+                let wasLoading = library == nil
                 try apply(data, completedCheck: action == "tick")
-                if error != nil { error = nil }
+                if (!quiet || wasLoading), error != nil { error = nil }
             } catch {
                 let description = error.localizedDescription
                 if self.error != description { self.error = description }
@@ -516,7 +517,11 @@ private final class RenewalProgressBuffer: @unchecked Sendable {
             if let destination = result.destination { verificationDestination = destination }
             if status == "authenticated" {
                 try apply(await Backend.request(["action": "status", "bonjour": wifi.endpoints]))
-                if reauthenticate { message = "Đã đăng nhập lại. Bạn có thể thử gia hạn lại trong App đã quản lý." }
+                if let signingMessage = result.signing_message, !signingMessage.isEmpty {
+                    message = signingMessage
+                } else if reauthenticate {
+                    message = "Đã đăng nhập lại. Bạn có thể thử gia hạn lại trong App đã quản lý."
+                }
             }
             return status
         } catch {
@@ -1020,13 +1025,13 @@ struct ContentView: View {
         .sheet(item: $loginSheet) { prompt in
             LoginView(reauthenticationEmail: prompt.email).environmentObject(model)
         }
-        .alert("Đăng xuất và xóa khóa ký trên Mac?", isPresented: $confirmingLogout) {
+        .alert("Đăng xuất khỏi MacLoadly?", isPresented: $confirmingLogout) {
             Button("Hủy", role: .cancel) {}
-            Button("Đăng xuất và xóa khóa ký", role: .destructive) {
+            Button("Đăng xuất", role: .destructive) {
                 Task { await model.perform("logout") }
             }
         } message: {
-            Text("Đăng xuất sẽ xóa khóa ký của tài khoản này khỏi MacLoadly. Chứng chỉ trên Apple vẫn còn. Nếu chỉ cần làm mới phiên, hãy chọn Hủy rồi bấm Đăng nhập lại để giữ khóa ký.")
+            Text("MacLoadly sẽ xóa phiên Apple và giữ khóa ký trong Keychain trên máy Mac này. Đăng nhập lại để tiếp tục gia hạn.")
         }
 
         .alert("Ngừng quản lý ứng dụng?", isPresented: $confirmingRemoval, presenting: removeTarget)
@@ -1333,11 +1338,10 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Text("Chứng chỉ ký").font(.headline)
-                if model.library?.account.xcode_identity == true {
-                    Label("Đã nhập chứng chỉ Xcode", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(MacLoadlyTheme.success)
-                }
+                Label("Đăng xuất vẫn giữ khóa ký trong Keychain trên Mac này.", systemImage: "key")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Text("Mở Quản lý chứng chỉ để khôi phục khóa cũ, sao lưu .p12 hoặc xin chứng chỉ mới.")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
                     Button("Nhập chứng chỉ Xcode…", action: chooseIdentity)
                     Button("Quản lý chứng chỉ…") { certificateSheet = true }
@@ -1582,6 +1586,12 @@ struct ContentView: View {
                         systemImage: "exclamationmark.triangle"
                     ).font(.callout).foregroundStyle(MacLoadlyTheme.warning)
                 }
+                if model.error == AppleProvisioning.MissingSigningKey.message {
+                    HStack {
+                        Button("Quản lý chứng chỉ…") { certificateSheet = true }
+                        Button("Nhập .p12…", action: chooseIdentity)
+                    }.disabled(model.busy)
+                }
                 if let progress = model.installProgress {
                     operationProgressBar(progress, label: "Tiến độ ký và cài IPA ước tính")
                 }
@@ -1620,10 +1630,7 @@ struct ContentView: View {
             }
             .disabled(!installReady || !preview.canInstall)
         }
-        Button(
-            model.library?.account.xcode_identity == true
-                ? "Ký bằng Xcode và cài" : "Ký và cài", action: model.installSelectedIPA
-        )
+        Button("Ký và cài", action: model.installSelectedIPA)
         .macLoadlyPrimaryButtonStyle()
         .disabled(!installReady || !preview.canInstall)
     }
@@ -1752,7 +1759,8 @@ struct ContentView: View {
                         .help(saved.email)
                 }
             } else if app.needsSigningIdentity, !isMissingSigningAccount {
-                Text(AppleProvisioning.SigningIdentityRequired.message)
+                Text(app.last_error_code == AppleProvisioning.MissingSigningKey.code
+                     ? AppleProvisioning.MissingSigningKey.message : AppleProvisioning.SigningIdentityRequired.message)
                     .font(.caption).foregroundStyle(MacLoadlyTheme.warning)
                 if let active = model.library?.account.email, EngineVault.accountSlug(active) == app.signing_account {
                     HStack {
@@ -1958,10 +1966,34 @@ struct CertificateList: Decodable {
     let certificates: [DevelopmentCertificate]
 }
 
+private struct LocalSigningList: Decodable {
+    struct Identity: Decodable, Identifiable {
+        let serial: String
+        let team: String
+        let fingerprint: String
+        let expires: String
+        let imported: Bool
+        var id: String { fingerprint }
+    }
+    let email: String
+    let identities: [Identity]
+}
+
 struct CertificateView: View {
     @EnvironmentObject var model: Model
     @Environment(\.dismiss) private var dismiss
     @State private var listing: CertificateList?
+    @State private var local: LocalSigningList?
+    @State private var localError: String?
+    @State private var deleting: LocalSigningList.Identity?
+    @State private var exporting: LocalSigningList.Identity?
+    @State private var recovery: Recovery?
+
+    private enum Recovery: String, Identifiable {
+        case restore = "restore_identity", issue = "request_certificate"
+        var id: String { rawValue }
+        var title: String { self == .restore ? "Khôi phục từ Keychain cũ" : "Xin chứng chỉ mới" }
+    }
     @State private var selected: DevelopmentCertificate?
     @State private var confirming = false
     @State private var issue: String?
@@ -1969,7 +2001,7 @@ struct CertificateView: View {
 
     var body: some View {
         MacLoadlySheet(title: "Chứng chỉ phát triển", systemImage: "checkmark.seal") {
-            if listing == nil && issue == nil {
+            if listing == nil && issue == nil && local == nil && localError == nil {
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("Đang tải chứng chỉ…")
@@ -1989,7 +2021,7 @@ struct CertificateView: View {
                 }
                 .disabled(model.busy)
                 Spacer()
-                if model.busy && listing != nil { ProgressView().controlSize(.small) }
+                if model.busy { ProgressView().controlSize(.small) }
                 Button {
                     Task { await request(forceReload: true) }
                 } label: {
@@ -1998,9 +2030,35 @@ struct CertificateView: View {
                 .disabled(model.busy)
             }
         }
-        .frame(width: 580, height: 400)
-        .task { await request() }
+        .frame(width: 620, height: 500)
+        .task { await request(forceReload: true) }
         .interactiveDismissDisabled(model.busy)
+        .sheet(item: $exporting) { identity in
+            if let local {
+                IdentityExportView(email: local.email, identity: identity)
+            }
+        }
+        .alert("Xóa khóa ký trên Mac?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting
+        ) { identity in
+            Button("Hủy", role: .cancel) {}
+            Button("Xóa khóa", role: .destructive) { Task { await deleteLocal(identity) } }
+        } message: { identity in
+            Text("Xóa bản sao của MacLoadly cho sê-ri \(identity.serial) trong Keychain. Chứng chỉ trên Apple và kho cũ vẫn còn. Hãy xuất .p12 trước nếu cần giữ khóa.")
+        }
+        .alert((recovery?.title ?? "") + "?", isPresented: Binding(
+            get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery
+        ) { action in
+            Button("Hủy", role: .cancel) {}
+            Button(action.title) { Task { await recover(action) } }
+        } message: { action in
+            if let listing {
+                let message = action == .restore
+                    ? "Chỉ lấy khóa khớp với chứng chỉ còn hiệu lực trên Apple. Kho cũ được giữ nguyên."
+                    : "MacLoadly kiểm tra lại khóa đã lưu trước khi gửi yêu cầu. Apple có thể từ chối nếu đã đạt giới hạn. Không chứng chỉ nào bị thu hồi."
+                Text("\(listing.email) · Team \(listing.team)\n\(message)")
+            }
+        }
         .alert("Thu hồi chứng chỉ này?", isPresented: $confirming, presenting: selected) { cert in
             Button("Hủy", role: .cancel) { selected = nil }
             Button("Thu hồi chứng chỉ", role: .destructive) {
@@ -2024,12 +2082,30 @@ struct CertificateView: View {
                 if let result {
                     Label(result, systemImage: "info.circle").foregroundStyle(.secondary)
                 }
+                if let localError {
+                    Text(localError).foregroundStyle(MacLoadlyTheme.danger)
+                }
+                if let local {
+                    Label("Keychain trên Mac · " + local.email, systemImage: "key").font(.headline)
+                    if local.identities.isEmpty {
+                        Text("Chưa có chứng chỉ kèm khóa riêng cho tài khoản này.").foregroundStyle(.secondary)
+                    }
+                    ForEach(local.identities) { identity in
+                        localRow(identity)
+                    }
+                    Divider().padding(.vertical, 4)
+                }
                 if let listing {
                     Label(
-                        "\(listing.email) · Team \(listing.team)", systemImage: "person.crop.circle"
+                        "Apple · \(listing.email) · Team \(listing.team)", systemImage: "person.crop.circle"
                     )
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                    HStack {
+                        Button("Khôi phục từ Keychain cũ…") { recovery = .restore }
+                            .macLoadlyPrimaryButtonStyle()
+                        Button("Xin chứng chỉ mới…") { recovery = .issue }
+                    }.disabled(model.busy || local == nil)
                     if listing.certificates.isEmpty {
                         Label("Apple không trả về chứng chỉ có thể chọn.", systemImage: "tray")
                     }
@@ -2040,6 +2116,71 @@ struct CertificateView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func localRow(_ identity: LocalSigningList.Identity) -> some View {
+        let matches = listing?.certificates.contains { $0.fingerprint == identity.fingerprint }
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(identity.imported ? "Danh tính Xcode" : "Apple Development").font(.headline)
+                Text("Sê-ri " + identity.serial).font(.caption.monospaced())
+                Text("Hết hạn " + readableDate(identity.expires)).font(.caption)
+                if !identity.team.isEmpty { Text("Team " + identity.team).font(.caption) }
+                if let matches {
+                    Text(matches ? "Apple có liệt kê chứng chỉ" : "Team đang chọn chưa liệt kê chứng chỉ")
+                        .foregroundStyle(matches ? MacLoadlyTheme.success : MacLoadlyTheme.warning)
+                        .font(.caption)
+                }
+            }.textSelection(.enabled)
+            Spacer()
+            Button("Xuất .p12…") { exporting = identity }
+            Button("Xóa khóa…", role: .destructive) { deleting = identity }
+        }
+        .disabled(model.busy)
+        .padding(14)
+        .background(MacLoadlyTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @MainActor private func loadLocal() async {
+        localError = nil
+        do {
+            let data = try await Backend.request(["action": "local_identities"])
+            local = try JSONDecoder().decode(LocalSigningList.self, from: data)
+        } catch {
+            local = nil
+            localError = error.localizedDescription
+        }
+    }
+
+    @MainActor private func deleteLocal(_ identity: LocalSigningList.Identity) async {
+        guard let local, await model.beginInteractiveWork() else { return }
+        defer { model.busy = false }
+        issue = nil
+        result = nil
+        do {
+            _ = try await Backend.request(["action": "delete_identity", "email": local.email,
+                                           "fingerprint": identity.fingerprint, "confirmed": true])
+            await loadLocal()
+            result = "Đã xóa bản sao khóa của MacLoadly trên Mac."
+        } catch { issue = error.localizedDescription }
+    }
+
+    @MainActor private func recover(_ action: Recovery) async {
+        guard let listing, await model.beginInteractiveWork() else { return }
+        defer { model.busy = false }
+        issue = nil
+        result = nil
+        do {
+            let data = try await Backend.request(["action": action.rawValue, "email": listing.email,
+                                                  "team": listing.team, "confirmed": true])
+            try model.apply(data)
+            model.error = nil
+            result = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["signing_message"] as? String
+            await loadLocal()
+            self.listing = nil
+            let refreshed = try await Backend.request(["action": "list_certificates", "force_reload": true])
+            self.listing = try JSONDecoder().decode(CertificateList.self, from: refreshed)
+        } catch { issue = error.localizedDescription }
     }
 
     private func certificateRow(_ certificate: DevelopmentCertificate) -> some View {
@@ -2076,6 +2217,10 @@ struct CertificateView: View {
         }
         issue = nil
         result = nil
+        if certificate == nil {
+            listing = nil
+            await loadLocal()
+        }
         var fields: [String: Any] = ["action": "list_certificates", "force_reload": forceReload]
         if let certificate {
             guard let listing else { return }
@@ -2095,6 +2240,56 @@ struct CertificateView: View {
                 result = "Hãy tải lại danh sách để xác nhận trạng thái trước khi thử lại."
             }
         }
+    }
+}
+
+private struct IdentityExportView: View {
+    let email: String
+    let identity: LocalSigningList.Identity
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var repeated = ""
+    @State private var saving = false
+    @State private var issue: String?
+
+    var body: some View {
+        MacLoadlySheet(title: "Xuất bản sao .p12", systemImage: "square.and.arrow.up") {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Sê-ri " + identity.serial).font(.caption.monospaced())
+                Text("Bản sao chứa khóa riêng. Đặt mật khẩu và giữ file ở nơi an toàn.")
+                SecureField("Mật khẩu file .p12", text: $password)
+                SecureField("Nhập lại mật khẩu", text: $repeated)
+                if let issue { Text(issue).foregroundStyle(MacLoadlyTheme.danger) }
+            }.disabled(saving)
+        } footer: {
+            HStack {
+                Button("Hủy", role: .cancel) { dismiss() }.disabled(saving)
+                Spacer()
+                Button("Chọn nơi lưu…") { Task { await save() } }
+                    .macLoadlyPrimaryButtonStyle()
+                    .disabled(saving || password.isEmpty || password != repeated)
+            }
+        }
+        .frame(width: 420)
+        .interactiveDismissDisabled(saving)
+    }
+
+    @MainActor private func save() async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        let panel = NSSavePanel()
+        panel.isRestorable = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "p12") ?? .data]
+        panel.nameFieldStringValue = "MacLoadly.p12"
+        guard await panel.begin() == .OK, let url = panel.url else { return }
+        do {
+            _ = try await Backend.request(["action": "export_identity", "email": email,
+                                           "fingerprint": identity.fingerprint, "path": url.path, "password": password])
+            password = ""
+            repeated = ""
+            dismiss()
+        } catch { issue = error.localizedDescription }
     }
 }
 

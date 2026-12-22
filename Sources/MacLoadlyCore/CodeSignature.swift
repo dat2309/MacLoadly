@@ -52,9 +52,14 @@ struct CodeSignature {
     }
 
     init(material: SigningIdentity.Material, intermediate: Data?) throws {
-        guard let certificate = SigningKey.certificate(material.cert_der) else { throw SigningIdentity.invalidPKCS12 }
-        try self.init(key: SigningKey.privateKey(material.key_pem), certificate: certificate,
-                      certificates: [], intermediate: intermediate)
+        let identity = try material.identity()
+        var key: SecKey?
+        var certificate: SecCertificate?
+        guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, let key,
+              SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, let certificate else {
+            throw EngineFailure("Không mở được danh tính ký.")
+        }
+        try self.init(key: key, certificate: certificate, certificates: [], intermediate: intermediate)
     }
 
     private init(key: SecKey, certificate: SecCertificate, certificates: [SecCertificate], intermediate: Data?) throws {
